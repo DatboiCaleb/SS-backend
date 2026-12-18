@@ -17,6 +17,7 @@ import Decimal from "decimal.js";
 import { InvoiceStatus } from "../types/enums";
 import { logger } from "../observability/logger";
 import { AppError } from "../utils/http-error";
+import { isPastDueDate } from "../utils/date.utils";
 
 /**
  * Frozen state transition map optimized for performance.
@@ -79,6 +80,18 @@ export interface PublicInvoiceDTO {
 @Index("idx_invoices_status_created_at", ["status", "createdAt"])
 @Index("idx_invoices_status_amount", ["status", "amount"])
 export class Invoice {
+  @Column({ name: "content_checksum", type: "varchar", length: 64, nullable: true })
+  contentChecksum?: string | null;
+
+  @Column({ name: "upload_session_id", type: "uuid", nullable: true })
+  uploadSessionId?: string | null;
+
+  @Column({ name: "upload_complete", type: "boolean", default: true })
+  uploadComplete?: boolean;
+
+  @Column({ name: "checksum_verified", type: "boolean", default: false })
+  checksumVerified?: boolean;
+
   @PrimaryGeneratedColumn("uuid")
   id!: string;
 
@@ -136,6 +149,28 @@ export class Invoice {
   @Column({ name: "risk_score", type: "decimal", precision: 5, scale: 2, nullable: true })
   riskScore!: string | null;
 
+  /** Invoice category/industry (e.g. "logistics", "retail"), used to match
+   * against auto-invest rule criteria (issue #596). Freeform; not an enum,
+   * since issuers list many industries and this isn't validated elsewhere yet. */
+  @Column({ name: "category", type: "varchar", length: 64, nullable: true })
+  @Index("idx_invoices_category")
+  category!: string | null;
+
+  /** Whether investing in (or buying secondary positions of) this invoice
+   * requires a non-expired investor accreditation (issue #780). */
+  @Column({ name: "requires_accreditation", type: "boolean", default: true })
+  requiresAccreditation!: boolean;
+
+  /** Holders cannot list fractions on the secondary market before this
+   * moment (issue #783). Set when the invoice is funded; null = no lock-up. */
+  @Column({ name: "lock_up_expiry", type: "timestamptz", nullable: true })
+  lockUpExpiry!: Date | null;
+
+  /** Royalty in basis points routed to the issuer on each secondary market
+   * sale of this invoice's fractions (issue #783). 0 = no royalty. */
+  @Column({ name: "secondary_royalty_bps", type: "int", default: 0 })
+  secondaryRoyaltyBps!: number;
+
   @Column({
     type: "enum",
     enum: InvoiceStatus,
@@ -172,6 +207,24 @@ export class Invoice {
   @Column({ name: "seller_wallet", type: "varchar", length: 56, nullable: true })
   @Index("idx_invoices_seller_wallet")
   sellerWallet!: string | null;
+
+  @Column({ name: "soroban_contract_id", type: "varchar", length: 56, nullable: true })
+  sorobanContractId!: string | null;
+
+  @Column({
+    name: "onchain_status",
+    type: "simple-enum",
+    enum: ["UNINITIALIZED", "ACTIVE", "SETTLED", "REFUNDED", "PAUSED"],
+    default: "UNINITIALIZED",
+    nullable: true,
+  })
+  onchainStatus!: "UNINITIALIZED" | "ACTIVE" | "SETTLED" | "REFUNDED" | "PAUSED" | null;
+
+  @Column({ name: "creation_tx_hash", type: "varchar", length: 64, nullable: true })
+  creationTxHash!: string | null;
+
+  @Column({ name: "last_synced_ledger", type: "bigint", nullable: true })
+  lastSyncedLedger!: string | null;
 
   @CreateDateColumn({ name: "created_at" })
   createdAt!: Date;
@@ -535,8 +588,7 @@ export class Invoice {
     if (!invoice.dueDate) return false;
 
     try {
-      const dueTime = new Date(invoice.dueDate).getTime();
-      return !isNaN(dueTime) && dueTime < referenceDate.getTime();
+      return isPastDueDate(invoice.dueDate, referenceDate);
     } catch {
       logger.warn("Invalid due date when checking overdue status", { invoiceId: invoice.id });
       return false;
@@ -596,7 +648,7 @@ export class Invoice {
    * Evaluates if the invoice due date has passed.
    */
   isExpired(referenceDate: Date = new Date()): boolean {
-    return this.dueDate ? new Date(this.dueDate).getTime() < referenceDate.getTime() : false;
+    return this.dueDate ? isPastDueDate(this.dueDate, referenceDate) : false;
   }
 
   /**

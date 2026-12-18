@@ -1,6 +1,7 @@
 import { config } from "dotenv";
 import "dotenv/config";
-import { Networks } from "stellar-sdk";
+import { Networks } from "@stellar/stellar-sdk";
+import { loadJwtKeyRing, type JwtKeyRing } from "../lib/jwt-keyring";
 
 config();
 
@@ -12,6 +13,7 @@ export interface AppConfig {
   jwt: {
     secret: string;
     expiresIn: string;
+    keyRing?: JwtKeyRing;
   };
   auth: {
     challengeTtlMs: number;
@@ -61,9 +63,12 @@ export interface AppConfig {
     intervalMs: number;
     batchSize: number;
   };
-  maintenance: {
-    enabled: boolean;
-    message: string | null;
+  /** Issue #783 — secondary market listing rules. */
+  secondaryMarket: {
+    /** Lock-up after an invoice is funded before holdings can be listed. 0 disables. */
+    lockUpPeriodSeconds: number;
+    /** How often active listings past their expiry are marked expired. */
+    expirySweepIntervalMs: number;
   };
   sorobanIndexer: {
     enabled: boolean;
@@ -107,6 +112,15 @@ export interface AppConfig {
   };
   /** Investor accreditation terms version (issue #473). Bumping forces re-ack. */
   termsVersion: string;
+  /**
+   * Issue #741 — suitability is a required precondition for investment.
+   * `required: false` is the only explicit way to disable the gate; a runtime
+   * failure of the risk-profile dependency must never disable it.
+   */
+  suitability: {
+    required: boolean;
+    lookupTimeoutMs: number;
+  };
   cache: {
     redisUrl?: string;
     invoicesListTtlSeconds: number;
@@ -155,6 +169,9 @@ const DEFAULT_IPFS_ALLOWED_MIME_TYPES = [
 const DEFAULT_IPFS_UPLOAD_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 const DEFAULT_IPFS_UPLOAD_RATE_LIMIT_MAX_UPLOADS = 10;
 
+const DEFAULT_SUITABILITY_REQUIRED = true;
+const DEFAULT_SUITABILITY_LOOKUP_TIMEOUT_MS = 5_000;
+
 // ---------------- HELPERS ----------------
 
 function parsePort(value?: string): number {
@@ -171,6 +188,15 @@ function parsePositiveInteger(value: string | undefined, fallback: number, name:
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed <= 0) {
     throw new Error(`${name} must be a positive integer.`);
+  }
+  return parsed;
+}
+
+function parseNonNegativeInteger(value: string | undefined, fallback: number, name: string): number {
+  if (!value) return fallback;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw new Error(`${name} must be a non-negative integer.`);
   }
   return parsed;
 }
@@ -263,6 +289,7 @@ export function getConfig(): AppConfig {
     jwt: {
       secret: requireString(process.env.JWT_SECRET, "JWT_SECRET"),
       expiresIn: process.env.JWT_EXPIRES_IN ?? DEFAULT_JWT_EXPIRES_IN,
+      keyRing: loadJwtKeyRing(process.env),
     },
 
     auth: {
@@ -438,13 +465,17 @@ export function getConfig(): AppConfig {
       ),
     },
 
-    maintenance: {
-      enabled: parseBoolean(
-        process.env.MAINTENANCE_MODE_ENABLED,
-        false,
-        "MAINTENANCE_MODE_ENABLED"
+    secondaryMarket: {
+      lockUpPeriodSeconds: parseNonNegativeInteger(
+        process.env.SECONDARY_MARKET_LOCK_UP_PERIOD_SECONDS,
+        0,
+        "SECONDARY_MARKET_LOCK_UP_PERIOD_SECONDS"
       ),
-      message: process.env.MAINTENANCE_MODE_MESSAGE?.trim() || null,
+      expirySweepIntervalMs: parsePositiveInteger(
+        process.env.SECONDARY_MARKET_EXPIRY_SWEEP_INTERVAL_MS,
+        5 * 60 * 1000,
+        "SECONDARY_MARKET_EXPIRY_SWEEP_INTERVAL_MS"
+      ),
     },
 
     sorobanIndexer: {
@@ -525,6 +556,19 @@ export function getConfig(): AppConfig {
     },
 
     termsVersion: (process.env.TERMS_VERSION?.trim() || "1"),
+
+    suitability: {
+      required: parseBoolean(
+        process.env.REQUIRE_INVESTMENT_SUITABILITY,
+        DEFAULT_SUITABILITY_REQUIRED,
+        "REQUIRE_INVESTMENT_SUITABILITY"
+      ),
+      lookupTimeoutMs: parsePositiveInteger(
+        process.env.INVESTMENT_SUITABILITY_LOOKUP_TIMEOUT_MS,
+        DEFAULT_SUITABILITY_LOOKUP_TIMEOUT_MS,
+        "INVESTMENT_SUITABILITY_LOOKUP_TIMEOUT_MS"
+      ),
+    },
 
     cache: {
       redisUrl: process.env.REDIS_URL || undefined,

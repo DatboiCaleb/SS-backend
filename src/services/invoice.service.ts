@@ -8,6 +8,7 @@ import { ServiceError } from "../utils/service-error";
 import { validateInvoiceForPublish } from "../lib/validate-invoice-for-publish";
 import {
   createInvoiceStateMachine,
+  assertDraftDeletion,
   entityManagerTransitionStore,
   type InvoiceStateMachine,
   type InvoiceTransition,
@@ -15,9 +16,24 @@ import {
   type TransitionOptions,
 } from "../lib/invoice-state-machine";
 import { InvoiceStatusHistory } from "../models/InvoiceStatusHistory.model";
+import { InvoiceDocument } from "../models/InvoiceDocument.model";
+import { InvoiceUploadSession } from "../models/InvoiceUploadSession.model";
+import { SecondaryListing } from "../models/SecondaryListing.model";
+import { SecondaryTrade } from "../models/SecondaryTrade.model";
+import { Transaction } from "../models/Transaction.model";
 import { logger } from "../observability/logger";
 import type { IPFSService, IPFSUploadResult } from "./ipfs.service";
 import { decodeInvoiceCursor, encodeInvoiceCursor } from "../utils/invoice-cursor.utils";
+import { percentageString } from "../utils/percentage.utils";
+import { parseContentChecksum, verifyDocumentChecksum } from "../lib/document-checksum";
+import {
+  decodeLifecycleHistoryCursor,
+  encodeLifecycleHistoryCursor,
+  redactLifecycleHistoryRow,
+  type LifecycleHistoryPage,
+  type LifecycleHistoryRow,
+  type LifecycleHistoryViewer,
+} from "../lib/invoice-lifecycle-history";
 
 export interface InvoiceRepositoryContract {
   findOne(options: { where: { id: string }; relations?: string[] }): Promise<Invoice | null>;
@@ -56,6 +72,7 @@ export interface UploadDocumentInput {
   fileBuffer: Buffer;
   filename: string;
   mimeType: string;
+  contentChecksum?: unknown;
 }
 
 export interface UploadDocumentResult {
@@ -63,6 +80,8 @@ export interface UploadDocumentResult {
   ipfsHash: string;
   fileSize: number;
   uploadedAt: string;
+  contentChecksum: string;
+  uploadComplete: boolean;
 }
 
 export interface CreateInvoiceInput {
@@ -76,6 +95,14 @@ export interface CreateInvoiceInput {
   dueDate: Date;
   ipfsHash?: string;
   riskScore?: string;
+  /** Extra columns captured by the public self-serve submission flow. */
+  sellerWallet?: string | null;
+  title?: string | null;
+  faceValue?: string | null;
+  fundingTarget?: string | null;
+  yieldBps?: number | null;
+  fundingDeadline?: Date | null;
+  ipfsDocumentUrl?: string | null;
 }
 
 export interface UpdateInvoiceInput {
@@ -169,6 +196,13 @@ export interface InvoiceDTO {
   createdAt: Date;
   updatedAt: Date;
   commitments?: CommitmentDTO[];
+  sellerWallet?: string | null;
+  title?: string | null;
+  faceValue?: string | null;
+  fundingTarget?: string | null;
+  yieldBps?: number | null;
+  fundingDeadline?: Date | null;
+  ipfsDocumentUrl?: string | null;
 }
 
 export interface GetInvoicesOptions {
@@ -193,6 +227,11 @@ export class InvoiceService {
     this.stateMachine =
       dependencies.stateMachine ??
       createInvoiceStateMachine({ notificationSink: dependencies.notificationSink });
+  }
+
+  private invoiceWriteLock(): { mode: "pessimistic_write" } | undefined {
+    // SQLite serializes writes and has no FOR UPDATE; production PostgreSQL always locks.
+    return this.dataSource?.options?.type === "sqlite" ? undefined : { mode: "pessimistic_write" };
   }
 
   /**
@@ -244,9 +283,11 @@ export class InvoiceService {
   ): Promise<Invoice> {
     let transition: InvoiceTransition;
     if (this.dataSource) {
-      transition = await this.dataSource.transaction((manager) =>
-        this.stateMachine.transition(entityManagerTransitionStore(manager), invoice, to, options)
-      );
+      transition = await this.dataSource.transaction(async (manager) => {
+        const current = await manager.findOne(Invoice, { where: { id: invoice.id }, lock: this.invoiceWriteLock() });
+        if (!current) throw new ServiceError("invoice_not_found", "Invoice not found", 404);
+        return this.stateMachine.transition(entityManagerTransitionStore(manager), current, to, options);
+      });
     } else {
       transition = await this.stateMachine.transition(
         { saveInvoice: (entity) => this.invoiceRepository.save(entity) },
@@ -305,6 +346,13 @@ export class InvoiceService {
         ipfsHash: input.ipfsHash?.trim() || null,
         riskScore: input.riskScore?.trim() || null,
         status: InvoiceStatus.DRAFT,
+        sellerWallet: input.sellerWallet ?? null,
+        title: input.title?.trim() || null,
+        faceValue: input.faceValue ?? null,
+        fundingTarget: input.fundingTarget ?? null,
+        yieldBps: input.yieldBps ?? null,
+        fundingDeadline: input.fundingDeadline ?? null,
+        ipfsDocumentUrl: input.ipfsDocumentUrl?.trim() || null,
       } as Partial<Invoice>);
 
       const saved = await this.invoiceRepository.save(invoice);
@@ -499,30 +547,36 @@ export class InvoiceService {
     skip?: number;
     status?: InvoiceStatus;
   }): Promise<{ invoices: InvoiceDTO[]; total: number; limit: number; hasMore: boolean }> {
-    const limit = Math.max(1, Math.min(options.limit ?? 20, 100));
-    const skip = Math.max(0, Math.min(options.skip ?? 0, 10000));
+    try {
+      const limit = Math.max(1, Math.min(options.limit ?? 20, 100));
+      const skip = Math.max(0, Math.min(options.skip ?? 0, 10000));
 
-    const where: FindOptionsWhere<Invoice> = {
-      deletedAt: IsNull(),
-      status: options.status ?? InvoiceStatus.PENDING,
-    };
+      const where: FindOptionsWhere<Invoice> = {
+        deletedAt: IsNull(),
+        status: options.status ?? InvoiceStatus.PENDING,
+      };
 
-    const [invoices, total] = await Promise.all([
-      this.invoiceRepository.find({
-        where,
-        skip,
-        take: limit,
-        order: { createdAt: "DESC" },
-      }),
-      this.invoiceRepository.count({ where }),
-    ]);
+      const [invoices, total] = await Promise.all([
+        this.invoiceRepository.find({
+          where,
+          skip,
+          take: limit,
+          order: { createdAt: "DESC" },
+        }),
+        this.invoiceRepository.count({ where }),
+      ]);
 
-    return {
-      invoices: invoices.map((inv) => this.toDTO(inv)),
-      total,
-      limit,
-      hasMore: skip + invoices.length < total,
-    };
+      return {
+        invoices: invoices.map((inv) => this.toDTO(inv)),
+        total,
+        limit,
+        hasMore: skip + invoices.length < total,
+      };
+    } catch (error) {
+      if (error instanceof ServiceError) throw error;
+      logger.error("Failed to fetch pending invoices for admin", { error });
+      throw new ServiceError("invoice_list_failed", "Failed to fetch pending invoices", 500);
+    }
   }
 
   /**
@@ -595,34 +649,54 @@ export class InvoiceService {
    */
   async deleteInvoice(invoiceId: string, sellerId: string): Promise<void> {
     try {
-      const invoice = await this.invoiceRepository.findOne({
-        where: { id: invoiceId },
+      if (!this.dataSource)
+        throw new ServiceError(
+          "invoice_delete_unavailable",
+          "Atomic invoice deletion requires a database transaction",
+          503
+        );
+      const transition = await this.dataSource.transaction(async (manager) => {
+        const invoice = await manager.findOne(Invoice, {
+          where: { id: invoiceId },
+          lock: this.invoiceWriteLock(),
+        });
+        if (!invoice) throw new ServiceError("invoice_not_found", "Invoice not found", 404);
+        assertDraftDeletion(invoice, { role: "seller", id: sellerId });
+        // Include historical and soft-deleted activity: linkage is permanent.
+        const dependencies = [
+          Investment,
+          InvoiceDocument,
+          InvoiceUploadSession,
+          SecondaryListing,
+          SecondaryTrade,
+          Transaction,
+        ] as const;
+        const linked: string[] = [];
+        for (const entity of dependencies) {
+          if (
+            await manager.getRepository(entity).count({ where: { invoiceId }, withDeleted: true })
+          )
+            linked.push(manager.connection.getMetadata(entity).tableName);
+        }
+        if (invoice.ipfsHash) linked.push("ipfs_document");
+        if (linked.length)
+          throw new ServiceError(
+            "invoice_has_dependents",
+            "An invoice with investment or document linkage cannot be deleted",
+            409,
+            { invoice_id: invoiceId, dependencies: linked }
+          );
+        const result = await this.stateMachine.transition(
+          entityManagerTransitionStore(manager),
+          invoice,
+          InvoiceStatus.CANCELLED,
+          { actor: { role: "seller", id: sellerId }, trigger: "seller_cancelled" }
+        );
+        result.invoice.deletedAt = new Date();
+        await manager.save(Invoice, result.invoice);
+        return result;
       });
-
-      if (!invoice) {
-        throw new ServiceError("invoice_not_found", "Invoice not found", 404);
-      }
-
-      // Verify ownership
-      if (invoice.sellerId !== sellerId) {
-        throw new ServiceError(
-          "unauthorized_invoice_access",
-          "You can only delete your own invoices",
-          403
-        );
-      }
-
-      // Only draft and cancelled invoices can be deleted
-      if (invoice.status !== InvoiceStatus.DRAFT && invoice.status !== InvoiceStatus.CANCELLED) {
-        throw new ServiceError(
-          "invalid_invoice_status",
-          `Cannot delete invoice in ${invoice.status} status`,
-          400
-        );
-      }
-
-      invoice.deletedAt = new Date();
-      await this.invoiceRepository.save(invoice);
+      await this.stateMachine.dispatch(transition);
     } catch (error) {
       if (error instanceof ServiceError) throw error;
       logger.error("Failed to delete invoice", { error, invoiceId });
@@ -635,6 +709,42 @@ export class InvoiceService {
    */
   async publishInvoice(input: PublishInvoiceInput): Promise<InvoiceDTO> {
     try {
+      if (this.dataSource) {
+        const transition = await this.dataSource.transaction(async (manager) => {
+          const invoice = await manager.findOne(Invoice, {
+            where: { id: input.invoiceId },
+            relations: ["seller"],
+            lock: this.invoiceWriteLock(),
+          });
+          if (!invoice) throw new ServiceError("invoice_not_found", "Invoice not found", 404);
+          if (invoice.sellerId !== input.sellerId) {
+            throw new ServiceError(
+              "unauthorized_invoice_access",
+              "You can only publish your own invoices",
+              403
+            );
+          }
+          const seller = invoice.seller as unknown as User;
+          if (!seller || seller.kycStatus !== KYCStatus.APPROVED) {
+            throw new ServiceError(
+              "kyc_approval_required",
+              "KYC approval is required to publish invoices",
+              403
+            );
+          }
+          return this.stateMachine.transition(
+            entityManagerTransitionStore(manager),
+            invoice,
+            InvoiceStatus.PUBLISHED,
+            {
+              actor: { role: "seller", id: input.sellerId, wallet: seller.stellarAddress },
+              trigger: "seller_published",
+            }
+          );
+        });
+        await this.stateMachine.dispatch(transition);
+        return this.toDTO(transition.invoice);
+      }
       const invoice = await this.invoiceRepository.findOne({
         where: { id: input.invoiceId },
         relations: ["seller"],
@@ -755,30 +865,121 @@ export class InvoiceService {
     invoiceId: string,
     sellerId: string
   ): Promise<InvoiceStatusHistoryDTO[]> {
+    try {
+      const invoice = await this.invoiceRepository.findOne({ where: { id: invoiceId } });
+      if (!invoice || invoice.sellerId !== sellerId) {
+        throw new ServiceError("invoice_not_found", "Invoice not found", 404);
+      }
+
+      if (!this.dataSource) {
+        return [];
+      }
+
+      const rows = await this.dataSource.getRepository(InvoiceStatusHistory).find({
+        where: { invoiceId },
+        order: { createdAt: "ASC" },
+      });
+
+      return rows.map((row) => ({
+        id: row.id,
+        fromStatus: row.fromStatus,
+        toStatus: row.toStatus,
+        actorRole: row.actorRole,
+        actorId: row.actorId,
+        trigger: row.trigger,
+        reason: row.reason,
+        createdAt: row.createdAt,
+      }));
+    } catch (error) {
+      if (error instanceof ServiceError) throw error;
+      logger.error("Failed to fetch invoice status history", { error, invoiceId });
+      throw new ServiceError("invoice_history_failed", "Failed to fetch invoice status history", 500);
+    }
+  }
+
+  /**
+   * One page of an invoice's lifecycle history (issue #795), oldest first.
+   *
+   * Visible to the invoice's seller and to admins. Anyone else, and any
+   * unknown invoice, gets the same 404, so a caller cannot tell whether an
+   * invoice they may not see exists or has history. Pages are keyset pages
+   * on (created_at, id): see lib/invoice-lifecycle-history.ts for why that
+   * order is total and why the cursor keeps microseconds.
+   */
+  async getInvoiceLifecycleHistory(
+    invoiceId: string,
+    viewer: LifecycleHistoryViewer,
+    options: { limit: number; cursor?: string | null }
+  ): Promise<LifecycleHistoryPage> {
     const invoice = await this.invoiceRepository.findOne({ where: { id: invoiceId } });
-    if (!invoice || invoice.sellerId !== sellerId) {
+    if (!invoice || (!viewer.isAdmin && invoice.sellerId !== viewer.id)) {
       throw new ServiceError("invoice_not_found", "Invoice not found", 404);
     }
 
+    const after = options.cursor
+      ? decodeLifecycleHistoryCursor(options.cursor, invoiceId)
+      : null;
+
     if (!this.dataSource) {
-      return [];
+      return { items: [], hasMore: false, nextCursor: null, limit: options.limit };
     }
 
-    const rows = await this.dataSource.getRepository(InvoiceStatusHistory).find({
-      where: { invoiceId },
-      order: { createdAt: "ASC" },
-    });
+    let rows: Array<{
+      id: string;
+      from_status: string;
+      to_status: string;
+      actor_role: string;
+      actor_id: string | null;
+      trigger: string;
+      reason: string | null;
+      created_at: Date;
+      created_at_exact: string;
+    }>;
+    try {
+      rows = await this.dataSource.query(
+        `SELECT "id", "from_status", "to_status", "actor_role", "actor_id", "trigger", "reason",
+                "created_at",
+                to_char("created_at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+                  AS "created_at_exact"
+         FROM "invoice_status_history"
+         WHERE "invoice_id" = $1
+           AND ($2::timestamptz IS NULL OR ("created_at", "id") > ($2::timestamptz, $3::uuid))
+         ORDER BY "created_at" ASC, "id" ASC
+         LIMIT $4`,
+        [invoiceId, after?.createdAt ?? null, after?.id ?? null, options.limit + 1]
+      );
+    } catch (error) {
+      logger.error("Failed to fetch invoice lifecycle history", { error, invoiceId });
+      throw new ServiceError("invoice_history_failed", "Failed to fetch invoice status history", 500);
+    }
 
-    return rows.map((row) => ({
-      id: row.id,
-      fromStatus: row.fromStatus,
-      toStatus: row.toStatus,
-      actorRole: row.actorRole,
-      actorId: row.actorId,
-      trigger: row.trigger,
-      reason: row.reason,
-      createdAt: row.createdAt,
-    }));
+    const hasMore = rows.length > options.limit;
+    const page = hasMore ? rows.slice(0, options.limit) : rows;
+    const last = page[page.length - 1];
+
+    return {
+      items: page.map((row) =>
+        redactLifecycleHistoryRow(
+          {
+            id: row.id,
+            fromStatus: row.from_status as LifecycleHistoryRow["fromStatus"],
+            toStatus: row.to_status as LifecycleHistoryRow["toStatus"],
+            actorRole: row.actor_role as LifecycleHistoryRow["actorRole"],
+            actorId: row.actor_id,
+            trigger: row.trigger,
+            reason: row.reason,
+            createdAt: new Date(row.created_at),
+          },
+          viewer
+        )
+      ),
+      hasMore,
+      nextCursor:
+        hasMore && last
+          ? encodeLifecycleHistoryCursor({ invoiceId, createdAt: last.created_at_exact, id: last.id })
+          : null,
+      limit: options.limit,
+    };
   }
 
   /**
@@ -905,9 +1106,11 @@ export class InvoiceService {
     const transitions = await this.dataSource.transaction(async (manager) => {
       const store = entityManagerTransitionStore(manager);
       const results: InvoiceTransition[] = [];
-      for (const { invoice, sellerWallet } of publishable) {
+      for (const { invoice, sellerWallet } of publishable.sort((a, b) => a.invoice.id.localeCompare(b.invoice.id))) {
+        const current = await manager.findOne(Invoice, { where: { id: invoice.id }, lock: this.invoiceWriteLock() });
+        if (!current) throw new ServiceError("invoice_not_found", "Invoice not found", 404);
         results.push(
-          await this.stateMachine.transition(store, invoice, InvoiceStatus.PUBLISHED, {
+          await this.stateMachine.transition(store, current, InvoiceStatus.PUBLISHED, {
             actor: { role: "seller", id: sellerId, wallet: sellerWallet },
             trigger: "seller_batch_published",
           })
@@ -931,34 +1134,42 @@ export class InvoiceService {
    * Upload document (IPFS) - hardened with size/type pre-check, graceful IPFS failure handling
    */
   async uploadDocument(input: UploadDocumentInput): Promise<UploadDocumentResult> {
-    try {
+    if (!input.fileBuffer?.length)
+      throw new ServiceError("empty_file", "File buffer is empty", 400);
+    const checksum = verifyDocumentChecksum(
+      input.fileBuffer,
+      parseContentChecksum(input.contentChecksum)
+    );
+    const upload = async (
+      repository: InvoiceRepositoryContract,
+      locked = false
+    ): Promise<UploadDocumentResult> => {
       const invoiceId = input.invoiceId?.trim();
       const sellerId = input.sellerId?.trim();
-      if (!invoiceId || !sellerId) {
+      if (!invoiceId || !sellerId)
         throw new ServiceError("invalid_input", "Invoice id and seller id are required", 400);
-      }
-      if (!input.fileBuffer || input.fileBuffer.length === 0) {
+      if (!input.fileBuffer?.length)
         throw new ServiceError("empty_file", "File buffer is empty", 400);
-      }
-
-      const invoice = await this.invoiceRepository.findOne({
+      const invoice = await repository.findOne({
         where: { id: invoiceId },
+        ...(locked ? { lock: this.invoiceWriteLock() } : {}),
       });
-      if (!invoice) {
-        throw new ServiceError("invoice_not_found", "Invoice not found", 404);
-      }
-
-      if (invoice.sellerId !== sellerId) {
+      if (!invoice) throw new ServiceError("invoice_not_found", "Invoice not found", 404);
+      if (invoice.sellerId !== sellerId)
         throw new ServiceError(
           "unauthorized_invoice_access",
           "You can only upload documents to your own invoices",
           403
         );
-      }
-
-      let uploadResult: IPFSUploadResult;
+      if (invoice.uploadComplete === false)
+        throw new ServiceError(
+          "upload_in_progress",
+          "Complete or restart the current upload session",
+          409
+        );
+      let result: IPFSUploadResult;
       try {
-        uploadResult = await this.ipfsService.uploadFile(
+        result = await this.ipfsService.uploadFile(
           input.fileBuffer,
           input.filename.trim(),
           input.mimeType.trim(),
@@ -966,23 +1177,33 @@ export class InvoiceService {
         );
       } catch (error) {
         if (error instanceof ServiceError) throw error;
-        logger.error("IPFS upload failed", { error, invoiceId });
         throw new ServiceError("ipfs_upload_failed", "Failed to upload document to IPFS", 502);
       }
-
-      invoice.ipfsHash = uploadResult.hash;
-      await this.invoiceRepository.save(invoice);
-
+      invoice.ipfsHash = result.hash;
+      invoice.contentChecksum = checksum;
+      invoice.checksumVerified = true;
+      invoice.uploadComplete = true;
+      invoice.uploadSessionId = null;
+      await repository.save(invoice);
       return {
         invoiceId,
-        ipfsHash: uploadResult.hash,
-        fileSize: uploadResult.size,
-        uploadedAt: uploadResult.timestamp,
+        ipfsHash: result.hash,
+        fileSize: input.fileBuffer.length,
+        uploadedAt: result.timestamp,
+        contentChecksum: checksum,
+        uploadComplete: true,
       };
+    };
+    try {
+      return this.dataSource
+        ? await this.dataSource.transaction((manager) =>
+            upload(manager.getRepository(Invoice), true)
+          )
+        : await upload(this.invoiceRepository);
     } catch (error) {
       if (error instanceof ServiceError) throw error;
       logger.error("Failed to process document upload", { error, invoiceId: input.invoiceId });
-      throw new ServiceError("document_upload_failed", "Failed to process document upload", 500);
+      throw new ServiceError("document_upload_failed", "Failed to upload document", 500);
     }
   }
 
@@ -995,41 +1216,48 @@ export class InvoiceService {
     requesterType?: string;
     isAdmin?: boolean;
   }): Promise<string> {
-    const invoiceId = input.invoiceId?.trim();
-    if (!invoiceId) {
-       throw new ServiceError("invalid_input", "Invoice id is required", 400);
-    }
-
-    const invoice = await this.invoiceRepository.findOne({
-      where: { id: invoiceId },
-    });
-
-    if (!invoice) {
-      throw new ServiceError("invoice_not_found", "Invoice not found", 404);
-    }
-
-    if (!invoice.ipfsHash) {
-      throw new ServiceError(
-        "document_not_found",
-        "This invoice does not have an attached document",
-        404
-      );
-    }
-
-    if (!input.isAdmin) {
-      // Must be an investor, or the seller who owns the invoice
-      if (input.requesterType !== UserType.INVESTOR && input.requesterType !== UserType.BOTH) {
-         if (invoice.sellerId !== input.requesterId) {
-            throw new ServiceError(
-               "unauthorized_invoice_access",
-               "You do not have permission to view this document",
-               403
-            );
-         }
+    try {
+      const invoiceId = input.invoiceId?.trim();
+      if (!invoiceId) {
+         throw new ServiceError("invalid_input", "Invoice id is required", 400);
       }
-    }
 
-    return invoice.ipfsHash;
+      const invoice = await this.invoiceRepository.findOne({
+        where: { id: invoiceId },
+      });
+
+      if (!invoice) {
+        throw new ServiceError("invoice_not_found", "Invoice not found", 404);
+      }
+
+      if (!invoice.ipfsHash) {
+        throw new ServiceError(
+          "document_not_found",
+          "This invoice does not have an attached document",
+          404
+        );
+      }
+
+      if (!input.isAdmin) {
+        // Must be an investor, or the seller who owns the invoice
+        if (input.requesterType !== UserType.INVESTOR && input.requesterType !== UserType.BOTH) {
+           if (invoice.sellerId !== input.requesterId) {
+              throw new ServiceError(
+                 "unauthorized_invoice_access",
+                 "You do not have permission to view this document",
+                 403
+              );
+           }
+        }
+      }
+
+      // This will generate the signed URL via Pinata API and log the attempt, throwing 503 on IPFS failure
+      return this.ipfsService.generateSignedUrl(invoice.ipfsHash);
+    } catch (error) {
+      if (error instanceof ServiceError) throw error;
+      logger.error("Failed to get document URL", { error, invoiceId: input.invoiceId });
+      throw new ServiceError("document_url_failed", "Failed to get document URL", 500);
+    }
   }
 
   /**
@@ -1043,67 +1271,68 @@ export class InvoiceService {
       committed_at: Date;
     }>
   > {
-    const invoice = await this.invoiceRepository.findOne({
-      where: { id: invoiceId },
-    });
+    try {
+      const invoice = await this.invoiceRepository.findOne({
+        where: { id: invoiceId },
+      });
 
-    if (!invoice) {
-      throw new ServiceError("invoice_not_found", "Invoice not found", 404);
-    }
+      if (!invoice) {
+        throw new ServiceError("invoice_not_found", "Invoice not found", 404);
+      }
 
-    if (invoice.sellerId !== sellerId) {
-      throw new ServiceError("forbidden", "You can only view investors for your own invoices", 403);
-    }
+      if (invoice.sellerId !== sellerId) {
+        throw new ServiceError("forbidden", "You can only view investors for your own invoices", 403);
+      }
 
-    if (invoice.status === InvoiceStatus.DRAFT) {
-      throw new ServiceError(
-        "invalid_invoice_status",
-        "Token holders can only be queried for published invoices",
-        400
+      if (invoice.status === InvoiceStatus.DRAFT) {
+        throw new ServiceError(
+          "invalid_invoice_status",
+          "Token holders can only be queried for published invoices",
+          400
+        );
+      }
+
+      if (!this.dataSource) {
+        throw new ServiceError("internal_error", "Database connection unavailable", 500);
+      }
+
+      const investmentRepository = this.dataSource.getRepository(Investment);
+
+      const investments = await investmentRepository
+        .createQueryBuilder("investment")
+        .leftJoinAndSelect("investment.investor", "investor")
+        .where("investment.invoiceId = :invoiceId", { invoiceId })
+        .andWhere("investment.deletedAt IS NULL")
+        .getMany();
+
+      if (investments.length === 0) {
+        return [];
+      }
+
+      const totalInvested = investments.reduce(
+        (sum, inv) => sum.plus(new Decimal(inv.investmentAmount)),
+        new Decimal(0)
       );
+
+      return investments.map((investment) => {
+        const investor = investment.investor as unknown as User;
+        const sharePercent = percentageString(investment.investmentAmount, totalInvested);
+
+        const address = investor.stellarAddress || "";
+        const truncatedWallet = address.length > 8 ? `${address.slice(0, 4)}...${address.slice(-4)}` : address;
+
+        return {
+          wallet: truncatedWallet,
+          amount: investment.investmentAmount,
+          share_percent: sharePercent,
+          committed_at: investment.createdAt,
+        };
+      });
+    } catch (error) {
+      if (error instanceof ServiceError) throw error;
+      logger.error("Failed to fetch invoice token holders", { error, invoiceId });
+      throw new ServiceError("token_holders_fetch_failed", "Failed to fetch invoice token holders", 500);
     }
-
-    if (!this.dataSource) {
-      throw new ServiceError("internal_error", "Database connection unavailable", 500);
-    }
-
-    const investmentRepository = this.dataSource.getRepository(Investment);
-
-    const investments = await investmentRepository
-      .createQueryBuilder("investment")
-      .leftJoinAndSelect("investment.investor", "investor")
-      .where("investment.invoiceId = :invoiceId", { invoiceId })
-      .andWhere("investment.deletedAt IS NULL")
-      .getMany();
-
-    if (investments.length === 0) {
-      return [];
-    }
-
-    const totalInvested = investments.reduce(
-      (sum, inv) => sum.plus(new Decimal(inv.investmentAmount)),
-      new Decimal(0)
-    );
-
-    return investments.map((investment) => {
-      const investor = investment.investor as unknown as User;
-      const percentage = totalInvested.isZero()
-        ? new Decimal(0)
-        : new Decimal(investment.investmentAmount)
-            .dividedBy(totalInvested)
-            .times(100)
-            .toDecimalPlaces(2);
-
-      const address = investor.stellarAddress || "";
-      const truncatedWallet = address.length > 8 ? `${address.slice(0, 4)}...${address.slice(-4)}` : address;
-
-      return {
-        wallet: truncatedWallet,
-        amount: investment.investmentAmount,
-        share_percent: percentage.toFixed(2),
-        committed_at: investment.createdAt,
-      };
-    });
   }
 
   /**
@@ -1115,28 +1344,34 @@ export class InvoiceService {
     contractId: string | null;
     status: string | null;
   }> {
-    const invoice = await this.invoiceRepository.findOne({
-      where: { id: invoiceId },
-    });
+    try {
+      const invoice = await this.invoiceRepository.findOne({
+        where: { id: invoiceId },
+      });
 
-    if (!invoice) {
-      throw new ServiceError("invoice_not_found", "Invoice not found", 404);
+      if (!invoice) {
+        throw new ServiceError("invoice_not_found", "Invoice not found", 404);
+      }
+
+      if (!invoice.smartContractId) {
+        throw new ServiceError(
+          "no_escrow_contract",
+          "This invoice does not have a deployed escrow contract",
+          404
+        );
+      }
+
+      return {
+        invoiceId: invoice.id,
+        hasEscrow: true,
+        contractId: invoice.smartContractId,
+        status: invoice.status,
+      };
+    } catch (error) {
+      if (error instanceof ServiceError) throw error;
+      logger.error("Failed to fetch invoice escrow status", { error, invoiceId });
+      throw new ServiceError("escrow_status_fetch_failed", "Failed to fetch escrow status", 500);
     }
-
-    if (!invoice.smartContractId) {
-      throw new ServiceError(
-        "no_escrow_contract",
-        "This invoice does not have a deployed escrow contract",
-        404
-      );
-    }
-
-    return {
-      invoiceId: invoice.id,
-      hasEscrow: true,
-      contractId: invoice.smartContractId,
-      status: invoice.status,
-    };
   }
 
   /**
@@ -1161,6 +1396,13 @@ export class InvoiceService {
       rejectionReason: invoice.rejectionReason ?? null,
       createdAt: invoice.createdAt,
       updatedAt: invoice.updatedAt,
+      sellerWallet: invoice.sellerWallet ?? null,
+      title: invoice.title ?? null,
+      faceValue: invoice.faceValue ?? null,
+      fundingTarget: invoice.fundingTarget ?? null,
+      yieldBps: invoice.yieldBps ?? null,
+      fundingDeadline: invoice.fundingDeadline ?? null,
+      ipfsDocumentUrl: invoice.ipfsDocumentUrl ?? null,
     };
   }
 }

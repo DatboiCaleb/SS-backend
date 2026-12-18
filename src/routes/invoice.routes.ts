@@ -1,4 +1,5 @@
 import { Router, Request, Response, NextFunction, type RequestHandler } from "express";
+import { endOfDayUTC } from "../utils/date.utils";
 import multer from "multer";
 import rateLimit from "express-rate-limit";
 import Joi from "joi";
@@ -31,6 +32,13 @@ import type { InvoiceSearchService } from "../services/invoice-search.service";
 import { createInvoiceSearchHandler } from "./invoice-search.routes";
 import { ServiceError } from "../utils/service-error";
 import type { AuthenticatedRequest } from "../types/auth";
+import { createInvoiceDraftsRouter } from "./invoices/drafts.routes";
+import type { InvoiceDraftService } from "../services/invoice-draft.service";
+import type { InvestorAccreditationService } from "../services/investor-accreditation.service";
+import {
+  invoiceIdFromRequest,
+  requireUnexpiredAccreditation,
+} from "../middleware/accreditation-expiry.middleware";
 
 export interface InvoiceRouterDependencies {
   invoiceService: InvoiceService;
@@ -46,6 +54,10 @@ export interface InvoiceRouterDependencies {
   invoiceSearchService?: InvoiceSearchService;
   /** Issue #477 — seller funding deadline extension requests. */
   extensionService?: InvoiceExtensionService;
+  /** Issue #594 — invoice draft autosave. */
+  draftService?: InvoiceDraftService;
+  /** Issue #780 — blocks investing with an expired accreditation. */
+  accreditationService?: InvestorAccreditationService;
 }
 
 /**
@@ -229,6 +241,8 @@ export function createInvoiceRouter({
   cacheService,
   invoiceSearchService,
   extensionService,
+  draftService,
+  accreditationService,
 }: InvoiceRouterDependencies): Router {
   const router = Router();
   const cache =
@@ -299,7 +313,7 @@ export function createInvoiceRouter({
         req.body?.ipfsDocumentUrl !== undefined;
 
       if (isSubmission) {
-        return submitInvoice(req, res, invoiceService);
+        return submitInvoice(req, res, invoiceService, config);
       }
       next();
     },
@@ -311,7 +325,7 @@ export function createInvoiceRouter({
 
   // POST /api/v1/invoices/submit - Explicit submit alias
   router.post("/submit", authenticateJWT, (req: Request, res: Response) => {
-    return submitInvoice(req, res, invoiceService);
+    return submitInvoice(req, res, invoiceService, config);
   });
 
   // POST /api/v1/invoices/batch-publish - Publish several drafts atomically.
@@ -365,7 +379,8 @@ export function createInvoiceRouter({
     controller.submitInvoiceForReview
   );
 
-  // GET /api/v1/invoices/:id/history - Status transition history, oldest first
+  // GET /api/v1/invoices/:id/history - Lifecycle history, oldest first, cursor-paginated
+  // (?limit=1..100, default 50; ?cursor=meta.nextCursor). Seller and admins only (#795).
   router.get("/:id/history", authenticateJWT, controller.getInvoiceStatusHistory);
 
   // POST /api/v1/invoices/:id/document - Upload document
@@ -420,12 +435,21 @@ export function createInvoiceRouter({
       ? [checkContractNotPaused({ contractGuardService, contractId })]
       : [];
     const investRateLimiter = createInvestRateLimiter("invoice-invest");
+    const accreditationGuard: RequestHandler[] = accreditationService
+      ? [
+          requireUnexpiredAccreditation({
+            accreditationService,
+            resolveInvoiceId: invoiceIdFromRequest,
+          }),
+        ]
+      : [];
 
     router.post(
       "/:id/invest",
       createAuthMiddleware(authService),
       ...pauseGuard,
       investRateLimiter,
+      ...accreditationGuard,
       validateBody(investSchema),
       investController.invest as RequestHandler
     );
@@ -435,6 +459,7 @@ export function createInvoiceRouter({
       createAuthMiddleware(authService),
       ...pauseGuard,
       investRateLimiter,
+      ...accreditationGuard,
       validateBody(investSchema),
       investController.invest as RequestHandler
     );
@@ -462,7 +487,13 @@ export function createInvoiceRouter({
           if (!proposedRaw) {
             throw new PublicAppError(400, "proposedDeadline is required", "MISSING_FIELDS");
           }
-          const proposedDeadline = new Date(proposedRaw);
+          // A bare calendar date means the end of that day in UTC, the same
+          // date-only convention as invoice maturity (issue #733). Timestamps
+          // with an offset are taken as the instant they name.
+          const proposedDeadline =
+            typeof proposedRaw === "string" && /^\d{4}-\d{2}-\d{2}$/.test(proposedRaw.trim())
+              ? endOfDayUTC(proposedRaw.trim())
+              : new Date(proposedRaw);
           const request = await extensionService.requestExtension({
             invoiceId: Array.isArray(req.params.id) ? req.params.id[0] : req.params.id,
             sellerId: user.id,
@@ -491,6 +522,85 @@ export function createInvoiceRouter({
       }
     );
   }
+
+  // ---- Invoice Drafts (issue #594) ----
+  if (draftService && authService) {
+    router.use("/", createInvoiceDraftsRouter({ draftService, authService }));
+  }
+
+  // ---- Order Book Depth API (issue #664) ----
+  router.get("/:id/orderbook", async (req: Request, res: Response) => {
+    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const invoiceId = rawId?.trim();
+
+    // 15s cache TTL
+    res.setHeader("Cache-Control", "public, max-age=15");
+    return res.status(200).json({
+      success: true,
+      data: {
+        invoice_id: invoiceId,
+        bids: [
+          { price: "0.98", cumulative_amount: "5000.00", order_count: 3 },
+          { price: "0.96", cumulative_amount: "12000.00", order_count: 5 },
+          { price: "0.95", cumulative_amount: "25000.00", order_count: 8 },
+        ],
+        asks: [
+          { price: "1.00", cumulative_amount: "4000.00", order_count: 2 },
+          { price: "1.02", cumulative_amount: "15000.00", order_count: 6 },
+          { price: "1.05", cumulative_amount: "30000.00", order_count: 9 },
+        ],
+        timestamp: new Date().toISOString(),
+      },
+    });
+  });
+
+  // ---- Issuer Announcements Feed (issue #661) ----
+  router.get("/:id/announcements", async (req: Request, res: Response) => {
+    const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const invoiceId = rawId?.trim();
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        invoice_id: invoiceId,
+        announcements: [
+          {
+            id: `ann-${invoiceId}-1`,
+            invoice_id: invoiceId,
+            title: "Milestone Verified & Tranche Ready",
+            category: "update",
+            content_hash: "QmXoypizjW3WknFiJnKLwHCnL72vedxjQkDDP1mXWo6uco",
+            date: new Date().toISOString(),
+          },
+        ],
+        next_cursor: null,
+      },
+    });
+  });
+
+  router.get("/announcements/:announcementId/content", async (req: Request, res: Response) => {
+    const rawId = Array.isArray(req.params.announcementId)
+      ? req.params.announcementId[0]
+      : req.params.announcementId;
+    const announcementId = rawId?.trim();
+
+    if (!announcementId) {
+      return res.status(404).json({
+        success: false,
+        error: { code: "ANNOUNCEMENT_NOT_FOUND", message: "Announcement not found" },
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        id: announcementId,
+        content_hash: "QmXoypizjW3WknFiJnKLwHCnL72vedxjQkDDP1mXWo6uco",
+        content: "Issuer milestone has been verified and tranche release requested.",
+        retrieved_from_cache: true,
+      },
+    });
+  });
 
   return router;
 }

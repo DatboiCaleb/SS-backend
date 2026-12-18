@@ -9,15 +9,19 @@ import { requireAdminRole } from "@/middleware/require-admin-role.middleware";
 import type { AuthService } from "@/services/auth.service";
 import type { AclService } from "@/services/acl.service";
 import type { InvoiceService } from "@/services/invoice.service";
+import type { InvestorInsightsService } from "@/services/investor-insights.service";
 import type { AdminUserService } from "@/services/admin-user.service";
 import { createAdminUsersRouter } from "./users.routes";
 import type { InvoiceExtensionService } from "@/services/invoice-extension.service";
 import type { AdminMetricsService, AdminMetricsQuery } from "@/services/admin-metrics.service";
 import type { AdminSettlementService } from "@/services/admin-settlement.service";
 import type { InvoiceEscrowContractService } from "@/services/stellar/invoice-escrow-contract.service";
+import type { FeeScheduleService } from "@/services/fee-schedule.service";
 import { approveKYC } from "./approve-kyc";
 import { rejectKYC } from "./reject-kyc";
 import { revokeKYC } from "./revoke-kyc";
+import { KycService } from "@/services/kyc.service";
+import { createKycController } from "@/controllers/kyc.controller";
 import { approveInvoice } from "./approve-invoice";
 import { rejectInvoice } from "./reject-invoice";
 import { createAclController } from "./acl";
@@ -26,13 +30,16 @@ import { createAdminRoyaltiesRouter } from "./royalties.routes";
 import { createAnalyticsSnapshotService } from "@/services/analytics-snapshot.service";
 import { createAdminAnalyticsTrendsRouter } from "./analytics-trends.routes";
 import { createAdminSettlementRouter } from "./settlement.routes";
-import { AppError } from "@/utils/http-error";
+import { createAdminFeesRouter } from "./fees.routes";
+import { createWaitlistRouter } from "./waitlist.routes";
+import { AppError, PublicAppError } from "@/utils/http-error";
+import { ServiceError } from "@/utils/service-error";
 import { logger } from "@/observability/logger";
 import type { AuthenticatedRequest } from "@/types/auth";
 import { listInvoices } from "./list-invoices";
 import { reviewInvoice } from "./review-invoice";
-import { createMaintenanceRouter } from "./maintenance.routes";
-import type { MaintenanceModeService } from "@/services/maintenance-mode.service";
+import type { WaitlistService } from "@/services/waitlist.service";
+import type { NotificationDispatcher } from "@/lib/notification-dispatcher";
 
 export interface AdminRouterDependencies {
   dataSource: DataSource;
@@ -40,6 +47,7 @@ export interface AdminRouterDependencies {
   authService: AuthService;
   aclService?: AclService;
   invoiceService?: InvoiceService;
+  investorInsightsService?: InvestorInsightsService;
   /** Optional: enables the /users management endpoints (admin JWT required). */
   adminUserService?: AdminUserService;
   extensionService?: InvoiceExtensionService;
@@ -48,9 +56,13 @@ export interface AdminRouterDependencies {
   /** Optional: enables POST /invoices/:invoiceId/settle for admin settlement. */
   adminSettlementService?: AdminSettlementService;
   adminWallets?: string[];
+  kycService?: KycService;
   invoiceEscrowContractService?: InvoiceEscrowContractService;
-  maintenanceMode?: MaintenanceModeService;
-  logger?: typeof logger;
+  feeScheduleService?: FeeScheduleService;
+  /** Optional: enables waitlist management endpoints (issue #599) */
+  waitlistService?: WaitlistService;
+  notificationService?: import("@/services/notification.service").NotificationService;
+  notificationDispatcher?: NotificationDispatcher;
 }
 
 interface ExtensionReviewBody {
@@ -93,6 +105,8 @@ function lazyRouter(create: () => Router): Router {
 export function createAdminRouter({
   dataSource,
   allowedCidrs,
+  invoiceService: _invoiceService,
+  investorInsightsService,
   authService,
   aclService,
   invoiceService,
@@ -101,9 +115,12 @@ export function createAdminRouter({
   metricsService: _metricsService,
   adminSettlementService,
   adminWallets = [],
+  kycService,
   invoiceEscrowContractService,
-  maintenanceMode,
-  logger: appLogger = logger,
+  feeScheduleService,
+  waitlistService: _waitlistService,
+  notificationService: _notificationService,
+  notificationDispatcher,
 }: AdminRouterDependencies): Router {
   const router = Router();
 
@@ -153,6 +170,68 @@ export function createAdminRouter({
   router.post("/revoke-kyc", (req, res) => {
     revokeKYC(req, res, dataSource);
   });
+
+  if (investorInsightsService) {
+    router.get("/onboarding-bonus/pool-balance", async (_req, res, next) => {
+      try {
+        const balance = await investorInsightsService.getBonusPoolBalance();
+        res.status(200).json({ success: true, data: { pool_balance: balance } });
+      } catch (error) {
+        next(error);
+      }
+    });
+  }
+
+  router.patch("/kyc/:id/review", (req, res, next) => {
+    const service = kycService ?? new KycService(dataSource, process.env.KYC_WEBHOOK_SECRET || "");
+    const controller = createKycController(service);
+    return controller.review(req, res, next);
+  });
+
+  if (notificationDispatcher) {
+    router.get("/notification-dead-letters", async (req, res, next) => {
+      try {
+        const rawLimit = req.query.limit === undefined ? 100 : Number(req.query.limit);
+        if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 500) {
+          throw new AppError(400, "Limit must be between 1 and 500.", "INVALID_LIMIT");
+        }
+        res.status(200).json({
+          success: true,
+          data: await notificationDispatcher.listDeadLetters(rawLimit),
+        });
+      } catch (error) {
+        next(error);
+      }
+    });
+
+    router.post("/notification-dead-letters/:eventId/replay", async (req, res, next) => {
+      try {
+        const actorId = (req as AuthenticatedRequest).user?.id ?? "admin-key";
+        const replayed = await notificationDispatcher.replayDeadLetter(
+          String(req.params.eventId),
+          actorId
+        );
+        if (!replayed) throw new AppError(404, "Dead letter not found.", "DEAD_LETTER_NOT_FOUND");
+        res.status(202).json({ success: true, data: { eventId: req.params.eventId, replayed } });
+      } catch (error) {
+        next(error);
+      }
+    });
+
+    router.delete("/notification-dead-letters/:eventId", async (req, res, next) => {
+      try {
+        const actorId = (req as AuthenticatedRequest).user?.id ?? "admin-key";
+        const discarded = await notificationDispatcher.discardDeadLetter(
+          String(req.params.eventId),
+          actorId
+        );
+        if (!discarded) throw new AppError(404, "Dead letter not found.", "DEAD_LETTER_NOT_FOUND");
+        res.status(200).json({ success: true, data: { eventId: req.params.eventId, discarded } });
+      } catch (error) {
+        next(error);
+      }
+    });
+  }
 
   if (invoiceService) {
     // Legacy x-admin-key routes
@@ -257,6 +336,12 @@ export function createAdminRouter({
 
           res.status(200).json({ success: true, data: result.request });
         } catch (error) {
+          if (error instanceof ServiceError) {
+            // Domain outcomes (not found, already reviewed, expired, beyond
+            // maturity...) keep their status and code instead of becoming 500s.
+            next(new PublicAppError(error.statusCode, error.message, error.code, error.details));
+            return;
+          }
           logger.error("Admin extension review failed", {
             error: error instanceof Error ? error.message : String(error),
           });
@@ -286,6 +371,19 @@ export function createAdminRouter({
 
   if (adminSettlementService) {
     router.use("/", createAdminSettlementRouter({ adminSettlementService }));
+  }
+
+  // ---- Fee schedule management (issue #592) ----
+  if (feeScheduleService) {
+    router.use("/", createAdminFeesRouter(feeScheduleService));
+  }
+
+  // ---- Waitlist management (issue #599) ----
+  if (_waitlistService) {
+    router.use(
+      "/waitlist",
+      createWaitlistRouter(_waitlistService, authService, _notificationService)
+    );
   }
 
   return router;

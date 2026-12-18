@@ -112,6 +112,7 @@ describe("Duplicate investment funding idempotency (issue #219)", () => {
                 asset_issuer: "GUSDC123",
                 amount,
                 to: "GESCROW123",
+                source_account: "GINVESTORDUP123",
               },
             ],
           },
@@ -202,6 +203,7 @@ describe("Duplicate investment funding idempotency (issue #219)", () => {
       investmentRepository.create({
         invoiceId: invoice.id,
         investorId: investor.id,
+        investorWallet: investor.stellarAddress,
         investmentAmount: "500.0000",
         expectedReturn: "526.3158",
         status: InvestmentStatus.PENDING,
@@ -268,6 +270,7 @@ describe("Duplicate investment funding idempotency (issue #219)", () => {
       investmentRepository.create({
         invoiceId: invoice.id,
         investorId: investor.id,
+        investorWallet: investor.stellarAddress,
         investmentAmount: "250.0000",
         expectedReturn: "263.1579",
         status: InvestmentStatus.PENDING,

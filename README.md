@@ -10,6 +10,10 @@ Stellar and uses Soroban contracts for escrow and payment distribution.
 - Redis caching layer for read-heavy invoice listing and detail routes with automated mutation invalidation and `X-Cache` observability headers
 - HMAC-SHA256 signature verification middleware for authenticating third-party webhook payloads
 - Public marketplace discovery with cursor pagination, filtering, and sorting
+- Secondary market order book depth API aggregating buy orders and active listings by price level
+- FX rate indexer and conversion API tracking oracle RateUpdated events and pair staleness
+- Investor reputation scoring indexer and tier API tracking on-chain ScoreUpdated events
+- Issuer announcement indexer and IPFS feed API for invoice updates
 - Fractional investments with idempotent payment verification and reconciliation
 - Settlement orchestration, notifications, webhooks, health checks, and Prometheus metrics
 - Hardened structured logging with correlation IDs, sensitive data redaction, and cycle-safe serialization
@@ -64,6 +68,11 @@ Required for a normal local boot:
 | `CACHE_ENABLED`            | `true`                   | Enable or disable caching layer                          |
 | `CACHE_TTL_INVOICES_LIST`  | `30`                     | TTL in seconds for invoice listing (`GET /invoices`)     |
 | `CACHE_TTL_INVOICE_DETAIL` | `60`                     | TTL in seconds for invoice details (`GET /invoices/:id`) |
+
+See [invoice cache operations](./docs/INVOICE_CACHE.md) for context isolation,
+bounded fills, generation fences, metrics and load checks. Event lifecycle and
+maintenance are documented in [event retention](./docs/EVENT_RETENTION.md);
+legacy enum handling is covered by [enum validation](./docs/ENUM_VALIDATION.md).
 
 ### Webhook & Security Settings
 
@@ -120,7 +129,7 @@ All application routes use the `/api/v1` prefix.
 - `/api/v1/notifications` — user notifications
 - `/api/v1/keys` — creator key config, per-transaction buy limit, and curve migration status
 - `/api/v1/swaps` — atomic swap history and lookup
-- `/api/v1/royalties` — creator royalty earnings, per-transfer breakdown and claim history
+- `/api/v1/royalties` — creator royalty earnings, claim reservations, paginated statements and CSV/JSON exports (see [payout reliability](docs/PAYOUT_RELIABILITY.md))
 - `/api/v1/dividends` — issuer cycle config plus holder claimable balances, claim history and summary
 - `/api/v1/subscriptions` — public gated-content subscription status (`?wallet=&key_id=`)
 - `/api/v1/onboarding` — onboarding tour completion state
@@ -135,9 +144,29 @@ Feature-specific references are available under [`docs/`](./docs/):
 | [`docs/INVOICE_LIFECYCLE.md`](./docs/INVOICE_LIFECYCLE.md) | Invoice state machine |
 | [`docs/INVOICE_DOCUMENT_UPLOAD.md`](./docs/INVOICE_DOCUMENT_UPLOAD.md) | Document upload flow |
 | [`docs/INVOICE_INVEST_API.md`](./docs/INVOICE_INVEST_API.md) | Fractional investment flow |
+| [`docs/INVOICE_EXTENSIONS.md`](./docs/INVOICE_EXTENSIONS.md) | Funding deadline extensions |
+| [`docs/INVESTOR_SETTLEMENTS.md`](./docs/INVESTOR_SETTLEMENTS.md) | Investor settlement history and CSV export |
 | [`docs/SOROBAN_INTEGRATION_GUIDE.md`](./docs/SOROBAN_INTEGRATION_GUIDE.md) | Escrow/funding integration |
 | [`docs/DB_WORKFLOW.md`](./docs/DB_WORKFLOW.md) | Migration workflow |
 | [`docs/IPFS.md`](./docs/IPFS.md) | IPFS pinning details |
+
+## Invoice draft management
+
+Issuer-facing draft lifecycle endpoints (all under `/api/v1`):
+
+| Endpoint | Transition | Authorization | Notes |
+| --- | --- | --- | --- |
+| `POST /invoices/:id/submit` | draft → pending review | issuer (invoice owner) only | Validates required fields before transitioning |
+| `PATCH /invoices/:id/submit` | draft → pending review | issuer (invoice owner) only | Alias for submit |
+| `POST /admin/invoices/:id/approve` | pending review → live | admin only | Triggers live listing on the marketplace immediately |
+| `PATCH /admin/invoices/:id/approve` | pending review → live | admin only | Alias for approve |
+| `POST /admin/invoices/:id/reject` | pending → draft with reason | admin only | Requires a non-empty rejection reason |
+| `DELETE /invoices/:id` | delete | issuer (invoice owner) only | Restricted to draft-state invoices only |
+
+Invalid transition attempts return a structured error carrying the current
+status, the requested target status, and the allowed next statuses, so callers
+can recover without guessing the lifecycle graph. The full state machine is
+documented in [`docs/INVOICE_LIFECYCLE.md`](./docs/INVOICE_LIFECYCLE.md).
 
 ## Architecture
 

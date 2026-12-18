@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import request from "supertest";
-import { Keypair, Networks } from "stellar-sdk";
+import { Keypair, Networks } from "@stellar/stellar-sdk";
 import { createApp } from "../src/app";
 import { User } from "../src/models/User.model";
 import { AuthService } from "../src/services/auth.service";
@@ -149,6 +149,17 @@ class InMemoryChallengeRepository implements ChallengeRepositoryContract {
       if (challenge.expiresAt < before || (challenge.consumedAt && challenge.consumedAt < before)) {
         this.challenges.delete(id);
         count++;
+      }
+    }
+    return count;
+  }
+
+  async supersedeActive(stellarAddress: string, at: Date) {
+    let count = 0;
+    for (const challenge of this.challenges.values()) {
+      if (challenge.stellarAddress === stellarAddress && !challenge.consumedAt) {
+        challenge.consumedAt = at;
+        count += 1;
       }
     }
     return count;
@@ -303,6 +314,44 @@ describe("Auth routes", () => {
       .expect(200);
 
     expect(meResponse.body.user.stellarAddress).toBe(keypair.publicKey());
+  });
+
+  it("invalidates the previous challenge when a new one is issued", async () => {
+    const { app } = createTestServer();
+    const keypair = Keypair.random();
+
+    const first = await request(app)
+      .post("/api/v1/auth/challenge")
+      .send({ publicKey: keypair.publicKey() })
+      .expect(201);
+    const second = await request(app)
+      .post("/api/v1/auth/challenge")
+      .send({ publicKey: keypair.publicKey() })
+      .expect(201);
+
+    const oldSignature = keypair
+      .sign(Buffer.from(first.body.challenge.message, "utf8"))
+      .toString("base64");
+    await request(app)
+      .post("/api/v1/auth/verify")
+      .send({
+        publicKey: keypair.publicKey(),
+        nonce: first.body.challenge.nonce,
+        signature: oldSignature,
+      })
+      .expect(401);
+
+    const newSignature = keypair
+      .sign(Buffer.from(second.body.challenge.message, "utf8"))
+      .toString("base64");
+    await request(app)
+      .post("/api/v1/auth/verify")
+      .send({
+        publicKey: keypair.publicKey(),
+        nonce: second.body.challenge.nonce,
+        signature: newSignature,
+      })
+      .expect(200);
   });
 
   it("rejects invalid signatures and reused nonces", async () => {

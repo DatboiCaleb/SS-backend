@@ -5,6 +5,7 @@ import type { AuthService } from "../services/auth.service";
 import type { AuthenticatedRequest } from "../types/auth";
 import type { AppLogger } from "../observability/logger";
 import { logger as globalLogger } from "../observability/logger";
+import { loadJwtKeyRing, verifyWithKeyRing } from "../lib/jwt-keyring";
 
 import { AppError, HttpError } from "../utils/http-error";
 import { UserType, KYCStatus } from "../types/enums";
@@ -37,8 +38,11 @@ export const MAX_BEARER_TOKEN_LENGTH = 4_096;
  */
 export const DEFAULT_AUTH_LOOKUP_TIMEOUT_MS = 5_000;
 
-/** Tokens are signed by AuthService with the default HMAC algorithm. */
-const ALLOWED_JWT_ALGORITHMS: jwt.Algorithm[] = ["HS256", "RS256", "ES256"];
+/**
+ * Tokens are verified against the symmetric JWT_SECRET, so only HMAC is
+ * accepted. Allowing RS256/ES256 here would open algorithm confusion attacks.
+ */
+export const ALLOWED_JWT_ALGORITHMS: jwt.Algorithm[] = ["HS256"];
 
 const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/;
 
@@ -192,16 +196,8 @@ export function createAuthMiddleware(
   };
 }
 
-async function processEfficiently(token: string, secret: string): Promise<jwt.JwtPayload> {
-  return new Promise((resolve, reject) => {
-    jwt.verify(token, secret, { algorithms: ALLOWED_JWT_ALGORITHMS }, (error, payload) => {
-      if (error) {
-        reject(error);
-      } else {
-        resolve(payload as jwt.JwtPayload);
-      }
-    });
-  });
+async function processEfficiently(token: string): Promise<jwt.JwtPayload> {
+  return verifyWithKeyRing(token, loadJwtKeyRing());
 }
 
 export async function authenticateJWT(req: Request, _res: Response, next: NextFunction): Promise<void> {
@@ -225,8 +221,7 @@ export async function authenticateJWT(req: Request, _res: Response, next: NextFu
     return;
   }
 
-  const secret = process.env.JWT_SECRET;
-  if (!secret) {
+  if (!process.env.JWT_SECRET) {
     // A server misconfiguration, not a problem with the caller's token.
     globalLogger.error("JWT_SECRET is not configured; cannot verify bearer tokens", {
       method: req.method,
@@ -240,7 +235,7 @@ export async function authenticateJWT(req: Request, _res: Response, next: NextFu
 
   let payload: jwt.JwtPayload;
   try {
-    payload = await processEfficiently(token, secret);
+    payload = await processEfficiently(token);
   } catch (error) {
     if (error instanceof jwt.JsonWebTokenError) {
       next(
@@ -268,15 +263,34 @@ export async function authenticateJWT(req: Request, _res: Response, next: NextFu
   }
 
   const { userId, stellarAddress, wallet, userType, role } = claims as Partial<AuthTokenPayload>;
+  const resolvedAddress = nonEmptyString(wallet) ?? nonEmptyString(stellarAddress) ?? subject;
+
+  // Issue #610: Check wallet suspension status
+  const { isWalletSuspended } = await import("@/middleware/suspended-wallet.middleware");
+  if (isWalletSuspended(resolvedAddress)) {
+    next(
+      new HttpError(
+        403,
+        "Wallet is suspended and cannot perform authenticated actions.",
+        buildAuthFailureDetails(token, "wallet_suspended")
+      )
+    );
+    return;
+  }
+
+  const claimsRecord = claims as Record<string, unknown>;
+  const rawKycStatus = claimsRecord.kycStatus as KYCStatus | undefined;
 
   (req as AuthenticatedRequest).user = {
     id: nonEmptyString(userId) ?? subject,
     // Tokens are issued with the wallet address as subject.
-    stellarAddress: nonEmptyString(wallet) ?? nonEmptyString(stellarAddress) ?? subject,
+    stellarAddress: resolvedAddress,
     email: null,
     userType: userType || role || (null as unknown as UserType),
-    kycStatus: null as unknown as KYCStatus,
-    isKycVerified: false,
+    kycStatus: rawKycStatus ?? (null as unknown as KYCStatus),
+    isKycVerified: Boolean(
+      claimsRecord.isKycVerified || rawKycStatus === KYCStatus.APPROVED
+    ),
     createdAt: new Date(),
     updatedAt: new Date(),
   };
@@ -355,7 +369,7 @@ export function requireSeller() {
   };
 }
 
-export function requireAdmin(adminWallets: string[]) {
+export function requireAdmin(adminWallets: string[] = []) {
   return (req: Request, _res: Response, next: NextFunction): void => {
     const user = (req as AuthenticatedRequest).user;
     if (!user) {
@@ -363,12 +377,15 @@ export function requireAdmin(adminWallets: string[]) {
       return;
     }
 
-    if (!adminWallets.includes(user.stellarAddress)) {
-      next(new AppError(403, "Admin privileges required", "ADMIN_REQUIRED"));
+    if (
+      user.userType === UserType.ADMIN ||
+      (adminWallets.length > 0 && adminWallets.includes(user.stellarAddress))
+    ) {
+      next();
       return;
     }
 
-    next();
+    next(new AppError(403, "Admin privileges required", "ADMIN_REQUIRED"));
   };
 }
 

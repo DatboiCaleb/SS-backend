@@ -376,10 +376,20 @@ describe("InvoiceEscrowContractService", () => {
           status: "NOT_FOUND",
         }),
       } as any;
+      const queryBuilder = {
+        insert: jest.fn().mockReturnThis(),
+        into: jest.fn().mockReturnThis(),
+        values: jest.fn().mockReturnThis(),
+        orIgnore: jest.fn().mockReturnThis(),
+        execute: jest.fn().mockResolvedValue(undefined),
+      };
 
       const rpcService = new InvoiceEscrowContractService({
         contractId: ESCROW_CONTRACT_ID,
         server: mockServer,
+        dataSource: {
+          createQueryBuilder: () => queryBuilder,
+        } as any,
         logger: mockLogger,
         confirmationPollMs: 1,
         confirmationAttempts: 2,

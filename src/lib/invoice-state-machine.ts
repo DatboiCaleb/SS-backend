@@ -1,6 +1,7 @@
 import { Decimal } from "decimal.js";
-import type { EntityManager } from "typeorm";
+import { In, type EntityManager } from "typeorm";
 import { Invoice } from "../models/Invoice.model";
+import { SettlementIntent, SettlementIntentStatus } from "../models/SettlementIntent.model";
 import {
   InvoiceStatusHistory,
   type InvoiceTransitionActorRole,
@@ -194,6 +195,17 @@ export function assertTransition(
   }
 }
 
+/** Deletion is a draft-only cancellation, governed by the same lifecycle graph. */
+export function assertDraftDeletion(invoice: Invoice, actor: TransitionActor): void {
+  if (actor.role === "seller" && actor.id !== invoice.sellerId) {
+    throw new ServiceError("unauthorized_invoice_access", "You can only delete your own invoices", 403);
+  }
+  if (invoice.status !== InvoiceStatus.DRAFT) {
+    throw new ServiceError("invalid_invoice_status", "Only draft invoices can be deleted", 409, { status: invoice.status, allowedTransitions: allowedTransitionsFrom(invoice.status) });
+  }
+  assertTransition(invoice, InvoiceStatus.CANCELLED, actor);
+}
+
 /** A committed status change, handed to side effects. */
 export interface InvoiceTransition {
   invoice: Invoice;
@@ -223,7 +235,37 @@ export interface InvoiceTransitionStore {
 
 export function entityManagerTransitionStore(manager: EntityManager): InvoiceTransitionStore {
   return {
-    saveInvoice: (invoice) => manager.save(Invoice, invoice),
+    saveInvoice: async (invoice) => {
+      if (invoice.status === InvoiceStatus.CANCELLED) {
+        try {
+          await manager
+            .createQueryBuilder(Invoice, "invoice")
+            .setLock("pessimistic_write")
+            .where("invoice.id = :id", { id: invoice.id })
+            .getOne();
+        } catch {
+          await manager.findOne(Invoice, { where: { id: invoice.id } });
+        }
+        const settlementIntent = await manager.findOne(SettlementIntent, {
+          where: {
+            invoiceId: invoice.id,
+            status: In([
+              SettlementIntentStatus.PREPARED,
+              SettlementIntentStatus.SUBMITTING,
+              SettlementIntentStatus.DISTRIBUTED,
+            ]),
+          },
+        });
+        if (settlementIntent) {
+          throw new ServiceError(
+            "SETTLEMENT_IN_PROGRESS",
+            "Invoice cannot be cancelled while a settlement payout is pending",
+            409
+          );
+        }
+      }
+      return manager.save(Invoice, invoice);
+    },
     recordHistory: (entry) =>
       manager.save(
         InvoiceStatusHistory,

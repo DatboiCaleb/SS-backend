@@ -18,7 +18,7 @@
   },
   "scripts": {
     "dev": "nodemon --exec ts-node -r tsconfig-paths/register src/index.ts",
-    "clean": "rm -rf dist coverage",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true }); require('node:fs').rmSync('coverage', { recursive: true, force: true });\"",
     "prebuild": "npm run clean",
     "build": "tsc -p tsconfig.json",
     "start": "node -r tsconfig-paths/register dist/index.js",
@@ -32,10 +32,13 @@
     "format": "prettier --write \"src/**/*.ts\" \"tests/**/*.ts\"",
     "format:check": "prettier --check \"src/**/*.ts\" \"tests/**/*.ts\"",
     "type-check": "tsc --noEmit",
+    "migrations:validate": "ts-node scripts/validate-migrations.ts",
     "db:migrate": "node -r ts-node/register ./node_modules/typeorm/cli.js migration:run -d src/config/data-source.ts",
     "db:migrate:revert": "node -r ts-node/register ./node_modules/typeorm/cli.js migration:revert -d src/config/data-source.ts",
     "db:migrate:show": "node -r ts-node/register ./node_modules/typeorm/cli.js migration:show -d src/config/data-source.ts",
     "verify:openapi": "ts-node -r tsconfig-paths/register scripts/verify-openapi-sync.ts",
+    "audit:retention": "ts-node -r tsconfig-paths/register scripts/audit-log-retention.ts",
+    "jwt:key-status": "ts-node -r tsconfig-paths/register scripts/jwt-key-status.ts",
     "ci": "npm run lint && npm run type-check && npm run build && npm run test:ci",
     "prepare": "husky"
   },
@@ -53,6 +56,8 @@
     "delay": "500"
   },
   "dependencies": {
+    "@stellar/stellar-sdk": "^12.3.0",
+    "archiver": "^7.0.1",
     "bcrypt": "^5.1.1",
     "cors": "^2.8.5",
     "decimal.js": "^10.6.0",
@@ -70,7 +75,7 @@
     "reflect-metadata": "^0.2.1",
     "sanitize-html": "^2.13.0",
     "sqlite3": "^5.1.7",
-    "stellar-sdk": "^11.2.0",
+    "stellar-sdk": "^11.3.0",
     "typeorm": "^0.3.17",
     "winston": "^3.11.0",
     "zod": "^4.6.5"
@@ -78,6 +83,7 @@
   "devDependencies": {
     "@commitlint/cli": "^20.5.0",
     "@commitlint/config-conventional": "^20.5.0",
+    "@types/archiver": "^6.0.2",
     "@types/bcrypt": "^5.0.2",
     "@types/cors": "^2.8.17",
     "@types/decimal.js": "^0.0.32",
