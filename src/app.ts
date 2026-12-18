@@ -806,6 +806,7 @@ export function createApp({
         authService,
         aclService,
         invoiceService,
+        investmentService,
         kycService,
         adminUserService,
         extensionService,

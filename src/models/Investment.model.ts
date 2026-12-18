@@ -13,6 +13,7 @@ import {
 } from "typeorm";
 import { InvestmentStatus } from "../types/enums";
 import type { StellarMemoType } from "../utils/stellar-memo";
+import type { InvestmentEligibilityEvidence } from "../lib/eligibility-evidence";
 import type { User } from "./User.model";
 import type { Invoice } from "./Invoice.model";
 
@@ -73,6 +74,29 @@ export class Investment {
 
   @Column({ name: "stellar_memo", type: "varchar", length: 64, nullable: true })
   stellarMemo!: string | null;
+
+  /** Policy version evaluated when gating this investment commitment (#1018). */
+  @Column({
+    name: "eligibility_policy_version",
+    type: "varchar",
+    length: 64,
+    nullable: true,
+    select: false,
+  })
+  eligibilityPolicyVersion?: string | null;
+
+  /**
+   * Privacy-minimized snapshot of accreditation, suitability, and risk inputs
+   * at investment creation time. Hidden from default SELECTs (`select: false`)
+   * so only authorized audit workflows read it (#1018).
+   */
+  @Column({
+    name: "eligibility_evidence",
+    type: "json",
+    nullable: true,
+    select: false,
+  })
+  eligibilityEvidence?: InvestmentEligibilityEvidence | null;
 
   @CreateDateColumn({ name: "created_at" })
   createdAt!: Date;
