@@ -1,6 +1,7 @@
 import { nativeToScVal, xdr } from "@stellar/stellar-sdk";
 import { EventIndexerService } from "../../../../src/services/stellar/event-indexer.service";
 import { InvestmentStatus, InvoiceStatus } from "../../../../src/types/enums";
+import { createInvestmentFundingMemo } from "../../../../src/utils/stellar-memo";
 import type { AppLogger } from "../../../../src/observability/logger";
 
 describe("EventIndexerService (Issue #135)", () => {
@@ -181,6 +182,97 @@ describe("EventIndexerService (Issue #135)", () => {
   });
 
   describe("ingestEvents & State Transitions", () => {
+    it("confirms an investment only when its funding event uses the bound memo", async () => {
+      const investment = {
+        id: "investment-1",
+        invoiceId: "invoice-1",
+        status: InvestmentStatus.PENDING,
+        stellarMemoType: null,
+        stellarMemo: null,
+      };
+      const memo = createInvestmentFundingMemo(investment.invoiceId, investment.id);
+      mockInvestmentRepo.findOne.mockImplementation(({ where }: { where?: Record<string, unknown> }) =>
+        Promise.resolve(where?.id === investment.id ? investment : null)
+      );
+
+      const service = new EventIndexerService({
+        contractIds: [ESCROW_CONTRACT_ID],
+        eventLogRepository: mockEventLogRepo,
+        investmentRepository: mockInvestmentRepo,
+        logger: mockLogger,
+      });
+
+      const processed = await service.ingestEvents([
+        {
+          id: "evt-bound-funding",
+          contractId: ESCROW_CONTRACT_ID,
+          ledger: 2000,
+          ledgerClosedAt: "2026-08-25T12:05:00Z",
+          txHash: "tx-bound-funding",
+          topic: "investment_funded",
+          topics: ["investment_funded", investment.invoiceId],
+          data: {
+            investment_id: investment.id,
+            memo_type: memo.type,
+            memo: memo.value,
+          },
+          inSuccessfulContractCall: true,
+        },
+      ]);
+
+      expect(processed).toBe(1);
+      expect(mockInvestmentRepo.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: InvestmentStatus.CONFIRMED,
+          stellarMemoType: memo.type,
+          stellarMemo: memo.value,
+        })
+      );
+    });
+
+    it("does not confirm an investment when a funding event memo is for another investment", async () => {
+      const investment = {
+        id: "investment-2",
+        invoiceId: "invoice-2",
+        status: InvestmentStatus.PENDING,
+        stellarMemoType: null,
+        stellarMemo: null,
+      };
+      const wrongMemo = createInvestmentFundingMemo(investment.invoiceId, "another-investment");
+      mockInvestmentRepo.findOne.mockImplementation(({ where }: { where?: Record<string, unknown> }) =>
+        Promise.resolve(where?.id === investment.id ? investment : null)
+      );
+
+      const service = new EventIndexerService({
+        contractIds: [ESCROW_CONTRACT_ID],
+        eventLogRepository: mockEventLogRepo,
+        investmentRepository: mockInvestmentRepo,
+        logger: mockLogger,
+      });
+
+      const processed = await service.ingestEvents([
+        {
+          id: "evt-wrong-funding-memo",
+          contractId: ESCROW_CONTRACT_ID,
+          ledger: 2001,
+          ledgerClosedAt: "2026-08-25T12:06:00Z",
+          txHash: "tx-wrong-funding-memo",
+          topic: "investment_funded",
+          topics: ["investment_funded", investment.invoiceId],
+          data: {
+            investment_id: investment.id,
+            memo_type: wrongMemo.type,
+            memo: wrongMemo.value,
+          },
+          inSuccessfulContractCall: true,
+        },
+      ]);
+
+      expect(processed).toBe(0);
+      expect(mockInvestmentRepo.save).not.toHaveBeenCalled();
+      expect(investment.status).toBe(InvestmentStatus.PENDING);
+    });
+
     it("should ingest create_escrow event and transition invoice to PUBLISHED", async () => {
       const service = new EventIndexerService({
         contractIds: [ESCROW_CONTRACT_ID],
@@ -326,10 +418,14 @@ describe("EventIndexerService (Issue #135)", () => {
     it("confirms an investment identified by the event payload", async () => {
       const investment = {
         id: "investment-1",
+        invoiceId: "invoice-1",
         status: InvestmentStatus.PENDING,
         transactionHash: null,
         fundingBlock: null,
+        stellarMemoType: null,
+        stellarMemo: null,
       };
+      const memo = createInvestmentFundingMemo(investment.invoiceId, investment.id);
       mockInvestmentRepo.findOne.mockResolvedValue(investment);
       const service = new EventIndexerService({
         contractIds: [ESCROW_CONTRACT_ID],
@@ -346,7 +442,11 @@ describe("EventIndexerService (Issue #135)", () => {
           txHash: "0xinvestment",
           topic: "investment_funded",
           topics: ["investment_funded"],
-          data: { investment_id: "investment-1" },
+          data: {
+            investment_id: "investment-1",
+            memo_type: memo.type,
+            memo: memo.value,
+          },
           inSuccessfulContractCall: true,
         },
       ]);
@@ -357,6 +457,8 @@ describe("EventIndexerService (Issue #135)", () => {
           status: InvestmentStatus.CONFIRMED,
           transactionHash: "0xinvestment",
           fundingBlock: "2006",
+          stellarMemoType: memo.type,
+          stellarMemo: memo.value,
         })
       );
     });

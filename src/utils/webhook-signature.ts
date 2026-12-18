@@ -286,18 +286,33 @@ export function parseTimestampMs(timestamp: string | number, unit: TimestampUnit
  *   handler can map to a 4xx response.
  */
 export function verifyWebhookSignatureHeaders(options: VerifyWebhookHeadersOptions): string {
+  return verifyWebhookSignatureHeadersWithKeyRing({
+    ...options,
+    currentKey: { id: "current", secret: options.secret },
+  }).timestamp;
+}
+
+/**
+ * Verifies a timestamped webhook signature against the current key and, while
+ * its configured overlap is active, the previous key. Both candidate HMACs
+ * are compared in constant time before selecting the matching key ID.
+ */
+export function verifyWebhookSignatureHeadersWithKeyRing(
+  options: VerifyWebhookKeyRingOptions
+): VerifiedWebhookSignature {
   const {
     payload,
     signature,
     timestamp,
-    secret,
+    currentKey,
+    previousKey,
     maxTimestampSkewMs = DEFAULT_MAX_TIMESTAMP_SKEW_MS,
     maxFutureSkewMs = 0,
     unit = "auto",
     now = () => Date.now(),
   } = options;
 
-  if (!secret) {
+  if (!currentKey?.secret || !currentKey.id) {
     throw new WebhookSignatureError("INVALID_SIGNATURE", "Webhook secret is not configured.");
   }
 
@@ -387,6 +402,7 @@ export function verifyWebhookSignatureHeaders(options: VerifyWebhookHeadersOptio
       "MALFORMED_SIGNATURE",
       "'x-webhook-signature' has an invalid length."
     );
+    previousMatches = crypto.timingSafeEqual(previousExpected, supplied);
   }
 
   const matches = crypto.timingSafeEqual(
@@ -399,4 +415,14 @@ export function verifyWebhookSignatureHeaders(options: VerifyWebhookHeadersOptio
   }
 
   return rawTimestampStr;
+}
+
+function parseExpiry(expiresAt: Date | number | string): number | null {
+  const timestamp =
+    expiresAt instanceof Date
+      ? expiresAt.getTime()
+      : typeof expiresAt === "number"
+        ? expiresAt
+        : new Date(expiresAt).getTime();
+  return Number.isFinite(timestamp) ? timestamp : null;
 }

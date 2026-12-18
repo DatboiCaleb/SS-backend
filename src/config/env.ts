@@ -101,6 +101,10 @@ export interface AppConfig {
   kyc: {
     skipVerification: boolean;
     webhookSecret?: string;
+    webhookKeyId: string;
+    webhookPreviousSecret?: string;
+    webhookPreviousKeyId?: string;
+    webhookPreviousSecretExpiresAt?: string;
   };
   admin: {
     ipWhitelist: string[];
@@ -251,6 +255,33 @@ function requireString(value: string | undefined, name: string): string {
 // ---------------- MAIN CONFIG ----------------
 
 export function getConfig(): AppConfig {
+  const kycWebhookSecret = process.env.KYC_WEBHOOK_SECRET ?? "";
+  const kycWebhookKeyId = process.env.KYC_WEBHOOK_KEY_ID?.trim() || "kyc-current";
+  const kycWebhookPreviousSecret = process.env.KYC_WEBHOOK_PREVIOUS_SECRET || undefined;
+  const kycWebhookPreviousKeyId = process.env.KYC_WEBHOOK_PREVIOUS_KEY_ID?.trim() || undefined;
+  const kycWebhookPreviousExpiresAt = process.env.KYC_WEBHOOK_PREVIOUS_EXPIRES_AT?.trim() || undefined;
+  const previousKeyConfigurationPresent = Boolean(
+    kycWebhookPreviousSecret || kycWebhookPreviousKeyId || kycWebhookPreviousExpiresAt
+  );
+
+  if (
+    previousKeyConfigurationPresent &&
+    (!kycWebhookPreviousSecret || !kycWebhookPreviousKeyId || !kycWebhookPreviousExpiresAt)
+  ) {
+    throw new Error(
+      "KYC_WEBHOOK_PREVIOUS_SECRET, KYC_WEBHOOK_PREVIOUS_KEY_ID, and KYC_WEBHOOK_PREVIOUS_EXPIRES_AT must be configured together."
+    );
+  }
+  if (kycWebhookPreviousKeyId === kycWebhookKeyId) {
+    throw new Error("KYC webhook current and previous key IDs must be different.");
+  }
+  if (
+    kycWebhookPreviousExpiresAt &&
+    Number.isNaN(Date.parse(kycWebhookPreviousExpiresAt))
+  ) {
+    throw new Error("KYC_WEBHOOK_PREVIOUS_EXPIRES_AT must be a valid ISO 8601 date.");
+  }
+
   return {
     port: parsePort(process.env.PORT),
     nodeEnv: process.env.NODE_ENV ?? "development",
@@ -512,7 +543,11 @@ export function getConfig(): AppConfig {
         process.env.NODE_ENV !== "production",
         "SKIP_KYC_VERIFICATION"
       ),
-      webhookSecret: process.env.KYC_WEBHOOK_SECRET ?? "",
+      webhookSecret: kycWebhookSecret,
+      webhookKeyId: kycWebhookKeyId,
+      webhookPreviousSecret: kycWebhookPreviousSecret,
+      webhookPreviousKeyId: kycWebhookPreviousKeyId,
+      webhookPreviousSecretExpiresAt: kycWebhookPreviousExpiresAt,
     },
 
     admin: {

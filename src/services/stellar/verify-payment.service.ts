@@ -6,7 +6,16 @@ import { StellarPaymentClaim } from "../../models/StellarPaymentClaim.model";
 import { InvestmentStatus, TransactionStatus, TransactionType } from "../../types/enums";
 import { ServiceError } from "../../utils/service-error";
 import type { AppLogger } from "../../observability/logger";
-import { normalizeHorizonPayment, normalizeHorizonTransaction } from "../../utils/horizon-response";
+import {
+  HorizonValidationError,
+  normalizeHorizonPayment,
+  normalizeHorizonTransaction,
+} from "../../utils/horizon-response";
+import {
+  createInvestmentFundingMemo,
+  isInvestmentFundingMemo,
+  type StellarMemoType,
+} from "../../utils/stellar-memo";
 
 type FetchLike = typeof fetch;
 type SleepFn = (ms: number) => Promise<void>;
@@ -52,6 +61,8 @@ interface PaymentMatch {
   sourceAccount: string;
   assetCode: string;
   assetIssuer: string;
+  memoType: StellarMemoType;
+  memo: string;
 }
 
 interface InvestmentReader {
@@ -113,6 +124,26 @@ export class VerifyPaymentService {
 
     if (!investment) {
       throw new ServiceError("investment_not_found", "Investment not found.", 404);
+    }
+
+    if (
+      (investment.stellarMemoType !== null && investment.stellarMemoType !== undefined) ||
+      (investment.stellarMemo !== null && investment.stellarMemo !== undefined)
+    ) {
+      if (
+        !isInvestmentFundingMemo(
+          investment.stellarMemoType,
+          investment.stellarMemo,
+          investment.invoiceId,
+          investment.id
+        )
+      ) {
+        throw new ServiceError(
+          "invalid_funding_memo",
+          "Investment has an invalid funding memo reference.",
+          422
+        );
+      }
     }
 
     if (investment.status === InvestmentStatus.CONFIRMED) {
@@ -286,12 +317,23 @@ export class VerifyPaymentService {
     expectedSourceAccount: string | null,
     operationIndex?: number
   ): Promise<PaymentMatch> {
-    const transaction = normalizeHorizonTransaction(
-      await this.fetchJson<HorizonTransactionResponse>(`/transactions/${stellarTxHash}`)
+    const rawTransaction = await this.fetchJson<HorizonTransactionResponse>(
+      `/transactions/${stellarTxHash}`
     );
+    const transaction = normalizeHorizonResponse(() => normalizeHorizonTransaction(rawTransaction));
 
     if (!transaction.successful) {
       throw new ServiceError("invalid_payment", "The Stellar transaction was not successful.", 422);
+    }
+
+    const expectedMemo = createInvestmentFundingMemo(investment.invoiceId, investment.id);
+    if (transaction.memoType !== expectedMemo.type || transaction.memo !== expectedMemo.value) {
+      throw new ServiceError(
+        "invalid_payment_memo",
+        "The Stellar transaction memo does not match this invoice and investment.",
+        422,
+        { expectedMemoType: expectedMemo.type }
+      );
     }
 
     const operations = await this.fetchJson<HorizonOperationsResponse>(
@@ -305,7 +347,7 @@ export class VerifyPaymentService {
           return null;
         }
         return {
-          ...normalizeHorizonPayment(operation),
+          ...normalizeHorizonResponse(() => normalizeHorizonPayment(operation)),
           operationIndex: index,
         };
       })
@@ -323,7 +365,11 @@ export class VerifyPaymentService {
         expectedSourceAccount !== null &&
         operation.sourceAccount === expectedSourceAccount &&
         operation.amount !== null &&
-        amountsWithinDelta(operation.amount, expectedAmount, this.config.allowedAmountDelta)
+        amountsWithinDelta(
+          operation.amount,
+          investment.investmentAmount,
+          this.config.allowedAmountDelta
+        )
       );
     });
 
@@ -344,14 +390,19 @@ export class VerifyPaymentService {
     }
 
     const match = matchingOperations[0];
+    if (match.amount === null) {
+      throw new ServiceError("invalid_payment", "Matched Stellar payment is missing its amount.", 422);
+    }
 
     return {
       operationIndex: match.operationIndex,
-      amount: match.amount ?? expectedAmount,
+      amount: match.amount,
       destination: match.destination ?? "",
       sourceAccount: match.sourceAccount ?? "",
       assetCode: match.assetCode ?? "",
       assetIssuer: match.assetIssuer ?? "",
+      memoType: expectedMemo.type,
+      memo: expectedMemo.value,
     };
   }
 
@@ -420,6 +471,17 @@ class TypeOrmInvestmentReader implements InvestmentReader {
     return this.repository.findOne({
       where: { id: investmentId },
     });
+  }
+}
+
+function normalizeHorizonResponse<T>(normalize: () => T): T {
+  try {
+    return normalize();
+  } catch (error) {
+    if (error instanceof HorizonValidationError) {
+      throw new ServiceError("invalid_payment", error.message, 422);
+    }
+    throw error;
   }
 }
 

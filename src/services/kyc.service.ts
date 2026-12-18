@@ -107,6 +107,8 @@ function isUniqueViolation(error: unknown): boolean {
 }
 
 export class KycService {
+  private readonly webhookKeys: KycWebhookKeyRing;
+
   constructor(
     private readonly dataSource: DataSource,
     private readonly webhookSecret: string,
@@ -247,16 +249,38 @@ export class KycService {
     );
   }
 
-  verifyWebhookSignature(rawBody: Buffer, signature: string | undefined): boolean {
-    if (!signature || !this.webhookSecret) return false;
-    const supplied = signature.replace(/^sha256=/, "");
-    const expected = crypto.createHmac("sha256", this.webhookSecret).update(rawBody).digest("hex");
-    const suppliedBuffer = Buffer.from(supplied, "hex");
-    const expectedBuffer = Buffer.from(expected, "hex");
-    return (
-      suppliedBuffer.length === expectedBuffer.length &&
-      crypto.timingSafeEqual(suppliedBuffer, expectedBuffer)
-    );
+  verifyWebhookSignatureWithKey(
+    rawBody: Buffer,
+    signature: string | undefined,
+    timestamp: string | undefined
+  ): VerifiedWebhookSignature | null {
+    if (!signature) return null;
+
+    try {
+      const verified = verifyWebhookSignatureHeadersWithKeyRing({
+        payload: rawBody.toString("utf8"),
+        signature: signature.replace(/^sha256=/i, "").trim(),
+        timestamp,
+        currentKey: this.webhookKeys.current,
+        previousKey: this.webhookKeys.previous,
+      });
+      this.appLogger.info("kyc.webhook.signature.verified", {
+        key_id: verified.keyId,
+        timestamp: verified.timestamp,
+      });
+      return verified;
+    } catch (error) {
+      if (error instanceof WebhookSignatureError) return null;
+      throw error;
+    }
+  }
+
+  verifyWebhookSignature(
+    rawBody: Buffer,
+    signature: string | undefined,
+    timestamp: string | undefined
+  ): boolean {
+    return this.verifyWebhookSignatureWithKey(rawBody, signature, timestamp) !== null;
   }
 
   /**

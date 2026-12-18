@@ -12,6 +12,7 @@ import {
   VersionColumn,
 } from "typeorm";
 import { InvestmentStatus } from "../types/enums";
+import type { StellarMemoType } from "../utils/stellar-memo";
 import type { User } from "./User.model";
 import type { Invoice } from "./Invoice.model";
 
@@ -19,6 +20,7 @@ import type { Invoice } from "./Invoice.model";
 @Index("uq_investments_invoice_wallet_block", ["invoiceId", "investorWallet", "fundingBlock"], {
   unique: true,
 })
+@Index("uq_investments_stellar_memo", ["stellarMemo"], { unique: true })
 export class Investment {
   @PrimaryGeneratedColumn("uuid")
   id!: string;
@@ -65,6 +67,12 @@ export class Investment {
 
   @Column({ name: "stellar_operation_index", type: "integer", nullable: true })
   stellarOperationIndex!: number | null;
+
+  @Column({ name: "stellar_memo_type", type: "varchar", length: 8, nullable: true })
+  stellarMemoType!: StellarMemoType | null;
+
+  @Column({ name: "stellar_memo", type: "varchar", length: 64, nullable: true })
+  stellarMemo!: string | null;
 
   @CreateDateColumn({ name: "created_at" })
   createdAt!: Date;

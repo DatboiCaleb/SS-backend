@@ -340,6 +340,10 @@ export function scheduleAnalyticsSnapshotJob(
 
   async function runJob(): Promise<void> {
     if (stopped) return;
+    if (isMaintenanceMode()) {
+      logger.info("AnalyticsSnapshotJob: Skipped during maintenance mode");
+      return;
+    }
     try {
       await trackTask(
         runAnalyticsSnapshotJob(dataSource, {

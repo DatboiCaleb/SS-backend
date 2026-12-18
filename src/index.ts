@@ -40,7 +40,7 @@ import { createAdminSettlementService } from "./services/admin-settlement.servic
 import { createMarketplaceService } from "./services/marketplace.service";
 import { createInvoiceSearchService } from "./services/invoice-search.service";
 import { createAdminUserService } from "./services/admin-user.service";
-import { KycService } from "./services/kyc.service";
+import { KycService, type KycWebhookKeyRing } from "./services/kyc.service";
 import { PaymentDistributorContractService } from "./services/stellar/payment-distributor-contract.service";
 import { createOnchainProjections } from "./services/onchain-projections.service";
 import { InvoiceEscrowContractService } from "./services/stellar/invoice-escrow-contract.service";
@@ -89,6 +89,7 @@ export async function bootstrap(): Promise<{
   settlementEvents: SettlementEventBus;
 }> {
   const config = getConfig();
+  const maintenanceMode = new MaintenanceModeService(config.maintenance);
 
   await ensureDatabaseReady(dataSource);
 
@@ -393,6 +394,7 @@ export async function bootstrap(): Promise<{
     settlementHistoryService,
     documentExportService,
     config,
+    maintenanceMode,
     logger,
     metricsEnabled: config.observability.metricsEnabled,
   });
@@ -415,12 +417,13 @@ export async function bootstrap(): Promise<{
     invoiceStateMachine,
     settlementEvents,
     config.maturity,
-    logger
+    logger,
+    isMaintenanceMode
   );
   maturityWorker.start();
 
   // ---- Start daily analytics snapshot cron (midnight UTC) ----
-  const snapshotScheduler = scheduleAnalyticsSnapshotJob(dataSource);
+  const snapshotScheduler = scheduleAnalyticsSnapshotJob(dataSource, isMaintenanceMode);
 
   // ---- Start daily subscription expiry notification check (midnight UTC) ----
   const subscriptionExpiryNotifier = buildSubscriptionExpiryNotifier(

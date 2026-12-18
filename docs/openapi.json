@@ -17,6 +17,11 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT"
+      },
+      "adminApiKey": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-admin-key"
       }
     },
     "schemas": {
@@ -280,6 +285,33 @@
           },
           "message": {
             "type": "string"
+          }
+        }
+      },
+      "MaintenanceModeStatus": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "message",
+          "changedAt",
+          "changedBy"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": "string",
+            "nullable": true
+          },
+          "changedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "changedBy": {
+            "type": "string",
+            "nullable": true
           }
         }
       },

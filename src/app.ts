@@ -10,6 +10,7 @@ import { createErrorMiddleware, notFoundMiddleware } from "./middleware/error.mi
 import { applyRateLimiters } from "./middleware/rate-limit.middleware";
 import { createRequestObservabilityMiddleware } from "./middleware/request-observability.middleware";
 import { sanitizeInputMiddleware } from "./middleware/sanitize-input.middleware";
+import { createMaintenanceModeMiddleware } from "./middleware/maintenance-mode.middleware";
 
 import { logger, type AppLogger } from "./observability/logger";
 import { getMetricsContentType, MetricsRegistry } from "./observability/metrics";
@@ -92,6 +93,7 @@ import type { InvestorAcknowledgementService } from "./services/investor-acknowl
 import type { InvoiceExtensionService } from "./services/invoice-extension.service";
 import type { AdminMetricsService } from "./services/admin-metrics.service";
 import type { PortfolioService } from "./services/portfolio.service";
+import type { DownloadCapabilityService } from "./services/download-capability.service";
 import type { SecondaryMarketService } from "./services/secondary-market.service";
 import type { WatchlistService } from "./services/watchlist.service";
 import type { InvestorInsightsService } from "./services/investor-insights.service";
@@ -265,6 +267,7 @@ export interface AppDependencies {
   acknowledgementService?: InvestorAcknowledgementService;
   extensionService?: InvoiceExtensionService;
   portfolioService?: PortfolioService;
+  downloadCapabilityService?: DownloadCapabilityService;
   adminMetricsService?: AdminMetricsService;
   feeScheduleService?: FeeScheduleService;
   issuerReputationService?: IssuerReputationService;
@@ -343,6 +346,7 @@ export function createApp({
   settlementWorker,
   acknowledgementService,
   portfolioService,
+  downloadCapabilityService,
   extensionService,
   adminMetricsService,
   feeScheduleService,
@@ -366,6 +370,7 @@ export function createApp({
   metricsRegistry = new MetricsRegistry(),
   readinessChecks,
   config,
+  maintenanceMode: configuredMaintenanceMode,
   http,
 }: AppDependencies) {
   const app = express();
@@ -419,6 +424,9 @@ export function createApp({
         : undefined,
     });
   }
+
+  app.use(createMaintenanceModeMiddleware(maintenanceMode));
+
   app.get("/health", async (_req, res) => {
     const requestId = (_req as RequestWithId).requestId ?? randomUUID();
 
@@ -437,6 +445,15 @@ export function createApp({
       requestId,
       data: {
         status: healthy ? "ok" : "degraded",
+        ...(maintenanceMode.isEnabled()
+          ? {
+              mode: "maintenance",
+              maintenanceMode: {
+                enabled: true,
+                message: maintenanceMode.getStatus().message,
+              },
+            }
+          : {}),
         timestamp: new Date().toISOString(),
         uptimeSeconds: Number(process.uptime().toFixed(3)),
         version: packageInfo.version,
@@ -559,6 +576,13 @@ export function createApp({
   app.use("/api/v1", createOnchainEventViewsRouter(dataSource));
   app.use("/", createOnchainEventViewsRouter(dataSource));
 
+  if (downloadCapabilityService) {
+    app.use(
+      "/api/v1/downloads",
+      createDownloadsRouter({ authService, downloadCapabilityService })
+    );
+  }
+
   if (kycService) {
     app.use("/api/v1/kyc", createKycRouter(kycService, authService));
     app.use("/kyc", createKycRouter(kycService, authService));
@@ -584,6 +608,7 @@ export function createApp({
       invoiceService,
       cacheService: invoiceCacheService,
       config,
+      downloadCapabilityService,
       investmentService,
       authService,
       contractGuardService,

@@ -155,6 +155,10 @@ export function createAdminRouter({
     });
   });
 
+  if (maintenanceMode) {
+    router.use("/maintenance", createMaintenanceRouter(maintenanceMode, appLogger));
+  }
+
   router.post("/approve-kyc", (req, res) => {
     approveKYC(req, res, dataSource);
   });

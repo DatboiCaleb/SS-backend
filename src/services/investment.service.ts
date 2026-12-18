@@ -1,3 +1,4 @@
+import { randomUUID } from "crypto";
 import {
   DataSource,
   EntityManager,
@@ -697,13 +698,18 @@ export class InvestmentService {
 
             let investment: Investment;
             try {
+              const investmentId = randomUUID();
+              const fundingMemo = createInvestmentFundingMemo(invoiceId, investmentId);
               investment = await manager.save(
                 Investment,
                 manager.create(Investment, {
+                  id: investmentId,
                   invoiceId,
                   investorId,
                   investorWallet: walletAddress,
                   fundingBlock,
+                  stellarMemoType: fundingMemo.type,
+                  stellarMemo: fundingMemo.value,
                   investmentAmount: amount.toFixed(4),
                   expectedReturn: expectedReturn.toFixed(4),
                   status: InvestmentStatus.PENDING,
@@ -983,9 +989,12 @@ export class InvestmentService {
 
           // 8. Create investment
           const investment = transactionalEntityManager.create(Investment, {
+            id: investmentId,
             invoiceId,
             investorId,
             investorWallet,
+            stellarMemoType: fundingMemo.type,
+            stellarMemo: fundingMemo.value,
             investmentAmount: amount.toFixed(4),
             expectedReturn: expectedReturn.toFixed(4),
             status: InvestmentStatus.PENDING,

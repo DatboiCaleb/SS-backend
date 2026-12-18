@@ -1208,9 +1208,9 @@ export class InvoiceService {
   }
 
   /**
-   * Generates a signed URL for an invoice document, verifying authorization.
+   * Returns an invoice document identifier after verifying access.
    */
-  async getDocumentUrl(input: {
+  async getDocumentHash(input: {
     invoiceId: string;
     requesterId?: string;
     requesterType?: string;

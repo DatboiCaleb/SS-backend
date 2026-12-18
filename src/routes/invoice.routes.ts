@@ -4,6 +4,7 @@ import multer from "multer";
 import rateLimit from "express-rate-limit";
 import Joi from "joi";
 import type { InvoiceService } from "../services/invoice.service";
+import type { DownloadCapabilityService } from "../services/download-capability.service";
 import type { AppConfig } from "../config/env";
 import { createInvoiceController } from "../controllers/invoice.controller";
 import { submitInvoice } from "./invoices/submit";
@@ -42,6 +43,7 @@ import {
 export interface InvoiceRouterDependencies {
   invoiceService: InvoiceService;
   config: AppConfig;
+  downloadCapabilityService?: DownloadCapabilityService;
   /** Both required to mount POST /:id/invest. */
   investmentService?: InvestmentService;
   authService?: AuthService;
@@ -230,6 +232,7 @@ function validateQuery(schema: Joi.Schema) {
 
 export function createInvoiceRouter({
   invoiceService,
+  downloadCapabilityService,
   config,
   investmentService,
   authService,
@@ -394,7 +397,33 @@ export function createInvoiceRouter({
   router.get(
     "/:id/document",
     authenticateJWT,
-    controller.getDocument
+    async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      try {
+        if (!req.user) throw new HttpError(401, "Authentication required");
+        if (!downloadCapabilityService) {
+          throw new HttpError(503, "Secure document downloads are unavailable");
+        }
+        const invoiceId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+
+        const resourceId = await invoiceService.getDocumentHash({
+          invoiceId,
+          requesterId: req.user.id,
+          requesterType: req.user.userType,
+        });
+        const link = await downloadCapabilityService.createLink({
+          subjectId: req.user.id,
+          audience: "invoice-document",
+          resourceId,
+        });
+        res.status(200).json({ success: true, data: link });
+      } catch (error) {
+        if (error instanceof ServiceError) {
+          next(new PublicAppError(error.statusCode, error.message, error.code, error.details));
+          return;
+        }
+        next(error);
+      }
+    }
   );
 
   // POST /api/v1/invoices/:id/invest - Buy a fractional share of an invoice.
