@@ -1,5 +1,6 @@
 import { VerifyPaymentService, PaymentVerificationInput } from "../../../../src/services/stellar/verify-payment.service";
 import { ServiceError } from "../../../../src/utils/service-error";
+import { createInvestmentFundingMemo } from "../../../../src/utils/stellar-memo";
 import { InvestmentStatus, TransactionStatus, TransactionType } from "../../../../src/types/enums";
 import type { Investment } from "../../../../src/models/Investment.model";
 import type { Transaction } from "../../../../src/models/Transaction.model";
@@ -58,10 +59,17 @@ describe("VerifyPaymentService", () => {
   };
 
   const createJsonResponse = (data: unknown, status = 200): Response => {
+    const defaultMemo = createInvestmentFundingMemo("invoice-001", TEST_INVESTMENT_ID);
+    const body =
+      typeof data === "object" &&
+      data !== null &&
+      typeof (data as { successful?: unknown }).successful === "boolean"
+        ? { memo_type: defaultMemo.type, memo: defaultMemo.value, ...data }
+        : data;
     return {
       ok: status >= 200 && status < 300,
       status,
-      json: () => Promise.resolve(data),
+      json: () => Promise.resolve(body),
     } as Response;
   };
 
@@ -219,6 +227,11 @@ describe("VerifyPaymentService", () => {
       expect(result.outcome).toBe("verified");
       expect(result.investmentId).toBe(TEST_INVESTMENT_ID);
       expect(result.status).toBe(InvestmentStatus.CONFIRMED);
+      const memo = createInvestmentFundingMemo(investment.invoiceId, investment.id);
+      expect(lockedInvestment).toMatchObject({
+        stellarMemoType: memo.type,
+        stellarMemo: memo.value,
+      });
       expect(fetchMock).toHaveBeenCalledTimes(2);
     });
   });
@@ -259,6 +272,87 @@ describe("VerifyPaymentService", () => {
         investmentId: TEST_INVESTMENT_ID,
         stellarTxHash: TEST_TX_HASH,
       })).rejects.toMatchObject({
+        code: "invalid_payment",
+        statusCode: 422,
+      });
+    });
+
+    it("should reject a transaction without the investment-bound memo", async () => {
+      const investment = createMockInvestment();
+
+      const { service, fetchMock } = createService({
+        investment,
+        fetchResponses: [createJsonResponse({ successful: true, memo_type: "none", memo: null })],
+      });
+
+      await expect(
+        service.verifyPayment({
+          investmentId: TEST_INVESTMENT_ID,
+          stellarTxHash: TEST_TX_HASH,
+        })
+      ).rejects.toMatchObject({
+        code: "invalid_payment_memo",
+        statusCode: 422,
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("should reject provider-normalized memo field names", async () => {
+      const investment = createMockInvestment();
+
+      const { service } = createService({
+        investment,
+        fetchResponses: [
+          createJsonResponse({
+            successful: true,
+            memoType: "hash",
+            memo: createInvestmentFundingMemo(investment.invoiceId, investment.id).value,
+          }),
+        ],
+      });
+
+      await expect(
+        service.verifyPayment({
+          investmentId: TEST_INVESTMENT_ID,
+          stellarTxHash: TEST_TX_HASH,
+        })
+      ).rejects.toMatchObject({
+        code: "invalid_payment",
+        statusCode: 422,
+      });
+    });
+
+    it("should reject a payment operation carrying a different memo", async () => {
+      const investment = createMockInvestment();
+
+      const { service } = createService({
+        investment,
+        fetchResponses: [
+          createJsonResponse({ successful: true }),
+          createJsonResponse({
+            _embedded: {
+              records: [
+                {
+                  type: "payment",
+                  asset_code: "USDC",
+                  asset_issuer: TEST_USDC_ISSUER,
+                  amount: "500.0000",
+                  to: TEST_ESCROW_KEY,
+                  memo_type: "hash",
+                  memo: "b".repeat(64),
+                },
+              ],
+            },
+          }),
+        ],
+      });
+
+      await expect(
+        service.verifyPayment({
+          investmentId: TEST_INVESTMENT_ID,
+          stellarTxHash: TEST_TX_HASH,
+        })
+      ).rejects.toMatchObject({
         code: "invalid_payment",
         statusCode: 422,
       });

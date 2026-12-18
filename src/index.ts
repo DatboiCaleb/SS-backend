@@ -32,7 +32,7 @@ import { createAdminSettlementService } from "./services/admin-settlement.servic
 import { createMarketplaceService } from "./services/marketplace.service";
 import { createInvoiceSearchService } from "./services/invoice-search.service";
 import { createAdminUserService } from "./services/admin-user.service";
-import { KycService } from "./services/kyc.service";
+import { KycService, type KycWebhookKeyRing } from "./services/kyc.service";
 import { PaymentDistributorContractService } from "./services/stellar/payment-distributor-contract.service";
 import { createOnchainProjections } from "./services/onchain-projections.service";
 import { InvoiceEscrowContractService } from "./services/stellar/invoice-escrow-contract.service";
@@ -48,12 +48,16 @@ import { createSecondaryMarketService } from "./services/secondary-market.servic
 import { createWatchlistService } from "./services/watchlist.service";
 import { createSettlementWorker } from "./workers/settlement.worker";
 import { scheduleAnalyticsSnapshotJob } from "./workers/analytics-snapshot.worker";
+import { MaintenanceModeService } from "./services/maintenance-mode.service";
+import { createPortfolioService } from "./services/portfolio.service";
+import { DownloadCapabilityService } from "./services/download-capability.service";
 
 export async function bootstrap(): Promise<{
   server: Server;
   settlementEvents: SettlementEventBus;
 }> {
   const config = getConfig();
+  const maintenanceMode = new MaintenanceModeService(config.maintenance);
 
   if (!dataSource.isInitialized) {
     await dataSource.initialize();
@@ -64,6 +68,14 @@ export async function bootstrap(): Promise<{
   const authService = createAuthService(dataSource, config, logger, metricsRegistry);
   const notificationService = createNotificationService(dataSource);
   const ipfsService = createIPFSService(config.ipfs, logger);
+  const portfolioService = createPortfolioService(dataSource);
+  const downloadCapabilityService = new DownloadCapabilityService(
+    dataSource,
+    config.jwt.secret,
+    ipfsService,
+    portfolioService,
+    logger
+  );
   // One state machine shared by every service that changes invoice status,
   // so transitions are validated, recorded and notified the same way.
   // Funded, settled, rejected and approved events fan out through the queued
@@ -137,7 +149,24 @@ export async function bootstrap(): Promise<{
       : undefined;
 
   const marketplaceService = createMarketplaceService(dataSource);
-  const kycService = new KycService(dataSource, config.kyc.webhookSecret ?? "", logger);
+  const kycWebhookKeys: KycWebhookKeyRing = {
+    current: {
+      id: config.kyc.webhookKeyId,
+      secret: config.kyc.webhookSecret ?? "",
+    },
+    ...(config.kyc.webhookPreviousSecret &&
+    config.kyc.webhookPreviousKeyId &&
+    config.kyc.webhookPreviousSecretExpiresAt
+      ? {
+          previous: {
+            id: config.kyc.webhookPreviousKeyId,
+            secret: config.kyc.webhookPreviousSecret,
+            expiresAt: config.kyc.webhookPreviousSecretExpiresAt,
+          },
+        }
+      : {}),
+  };
+  const kycService = new KycService(dataSource, kycWebhookKeys, logger);
 
   // Keep process.env.TERMS_VERSION aligned with resolved config for services
   // that read the env directly (acknowledgement gate in InvestmentService).
@@ -183,7 +212,8 @@ export async function bootstrap(): Promise<{
   const watchlistService = createWatchlistService(dataSource);
 
   // ---- Feature: Settlement Worker ----
-  const settlementWorker = createSettlementWorker(dataSource, settlementService);
+  const isMaintenanceMode = () => maintenanceMode.isEnabled();
+  const settlementWorker = createSettlementWorker(dataSource, settlementService, isMaintenanceMode);
 
   const app = createApp({
     authService,
@@ -208,9 +238,11 @@ export async function bootstrap(): Promise<{
     curveMigrationService: projections.curveMigrationService,
     secondaryMarketService,
     watchlistService,
+    downloadCapabilityService,
     settlementWorker,
     invoiceEscrowContractService: invoiceEscrowContract,
     config,
+    maintenanceMode,
     logger,
     metricsEnabled: config.observability.metricsEnabled,
   });
@@ -228,12 +260,13 @@ export async function bootstrap(): Promise<{
     invoiceStateMachine,
     settlementEvents,
     config.maturity,
-    logger
+    logger,
+    isMaintenanceMode
   );
   maturityWorker.start();
 
   // ---- Start daily analytics snapshot cron (midnight UTC) ----
-  const snapshotScheduler = scheduleAnalyticsSnapshotJob(dataSource);
+  const snapshotScheduler = scheduleAnalyticsSnapshotJob(dataSource, isMaintenanceMode);
 
   // ---- Start settlement worker cron (hourly) ----
   settlementWorker.start("0 * * * *");
@@ -247,6 +280,7 @@ export async function bootstrap(): Promise<{
           logger,
           lagAlertThresholdLedgers: config.sorobanIndexer.lagAlertThresholdLedgers,
           eventBus: projections.eventBus,
+          isMaintenanceMode,
         })
       : undefined;
 

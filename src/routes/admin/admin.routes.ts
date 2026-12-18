@@ -31,6 +31,8 @@ import { logger } from "@/observability/logger";
 import type { AuthenticatedRequest } from "@/types/auth";
 import { listInvoices } from "./list-invoices";
 import { reviewInvoice } from "./review-invoice";
+import { createMaintenanceRouter } from "./maintenance.routes";
+import type { MaintenanceModeService } from "@/services/maintenance-mode.service";
 
 export interface AdminRouterDependencies {
   dataSource: DataSource;
@@ -47,6 +49,8 @@ export interface AdminRouterDependencies {
   adminSettlementService?: AdminSettlementService;
   adminWallets?: string[];
   invoiceEscrowContractService?: InvoiceEscrowContractService;
+  maintenanceMode?: MaintenanceModeService;
+  logger?: typeof logger;
 }
 
 interface ExtensionReviewBody {
@@ -97,7 +101,9 @@ export function createAdminRouter({
   metricsService: _metricsService,
   adminSettlementService,
   adminWallets = [],
-  invoiceEscrowContractService
+  invoiceEscrowContractService,
+  maintenanceMode,
+  logger: appLogger = logger,
 }: AdminRouterDependencies): Router {
   const router = Router();
 
@@ -131,6 +137,10 @@ export function createAdminRouter({
       requireAdminRoleMiddleware(req, res, next);
     });
   });
+
+  if (maintenanceMode) {
+    router.use("/maintenance", createMaintenanceRouter(maintenanceMode, appLogger));
+  }
 
   router.post("/approve-kyc", (req, res) => {
     approveKYC(req, res, dataSource);

@@ -100,6 +100,26 @@ export interface VerifyWebhookHeadersOptions {
   now?: () => number;
 }
 
+export interface WebhookVerificationKey {
+  id: string;
+  secret: string;
+}
+
+export interface PreviousWebhookVerificationKey extends WebhookVerificationKey {
+  expiresAt: Date | number | string;
+}
+
+export interface VerifyWebhookKeyRingOptions
+  extends Omit<VerifyWebhookHeadersOptions, "secret"> {
+  currentKey: WebhookVerificationKey;
+  previousKey?: PreviousWebhookVerificationKey;
+}
+
+export interface VerifiedWebhookSignature {
+  timestamp: string;
+  keyId: string;
+}
+
 /**
  * Verify that a webhook request is authentic: a signature header must be
  * present, well-formed, unexpired (within the allowed timestamp skew), and
@@ -113,16 +133,31 @@ export interface VerifyWebhookHeadersOptions {
  *   handler can map to a 4xx response.
  */
 export function verifyWebhookSignatureHeaders(options: VerifyWebhookHeadersOptions): string {
+  return verifyWebhookSignatureHeadersWithKeyRing({
+    ...options,
+    currentKey: { id: "current", secret: options.secret },
+  }).timestamp;
+}
+
+/**
+ * Verifies a timestamped webhook signature against the current key and, while
+ * its configured overlap is active, the previous key. Both candidate HMACs
+ * are compared in constant time before selecting the matching key ID.
+ */
+export function verifyWebhookSignatureHeadersWithKeyRing(
+  options: VerifyWebhookKeyRingOptions
+): VerifiedWebhookSignature {
   const {
     payload,
     signature,
     timestamp,
-    secret,
+    currentKey,
+    previousKey,
     maxTimestampSkewMs = DEFAULT_MAX_TIMESTAMP_SKEW_MS,
     now = () => Date.now(),
   } = options;
 
-  if (!secret) {
+  if (!currentKey?.secret || !currentKey.id) {
     throw new WebhookSignatureError("INVALID_SIGNATURE", "Webhook secret is not configured.");
   }
 
@@ -140,7 +175,8 @@ export function verifyWebhookSignatureHeaders(options: VerifyWebhookHeadersOptio
     );
   }
 
-  const skewMs = now() - parseTimestampMs(timestamp);
+  const nowMs = now();
+  const skewMs = nowMs - parseTimestampMs(timestamp);
 
   if (Number.isNaN(skewMs) || !Number.isFinite(skewMs)) {
     throw new WebhookSignatureError(
@@ -164,22 +200,41 @@ export function verifyWebhookSignatureHeaders(options: VerifyWebhookHeadersOptio
     );
   }
 
-  const expected = computeWebhookSignatureForTimestamp(payload, timestamp, secret);
-
-  if (expected.length !== signature.length) {
-    throw new WebhookSignatureError(
-      "MALFORMED_SIGNATURE",
-      "'x-webhook-signature' has an invalid length."
-    );
+  const previousExpiresAt = previousKey ? parseExpiry(previousKey.expiresAt) : null;
+  const previousKeyActive =
+    !!previousKey &&
+    !!previousKey.secret &&
+    !!previousKey.id &&
+    previousExpiresAt !== null &&
+    nowMs < previousExpiresAt;
+  if (previousKey && (previousExpiresAt === null || !previousKey.secret || !previousKey.id)) {
+    throw new Error("Previous webhook key requires an ID, secret, and valid expiration.");
   }
 
-  const matches = crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
+  const supplied = Buffer.from(signature, "hex");
+  const currentExpected = Buffer.from(
+    computeWebhookSignatureForTimestamp(payload, timestamp, currentKey.secret),
+    "hex"
+  );
+  const currentMatches = crypto.timingSafeEqual(currentExpected, supplied);
 
-  if (!matches) {
+  let previousMatches = false;
+  if (previousKeyActive && previousKey) {
+    const previousExpected = Buffer.from(
+      computeWebhookSignatureForTimestamp(payload, timestamp, previousKey.secret),
+      "hex"
+    );
+    previousMatches = crypto.timingSafeEqual(previousExpected, supplied);
+  }
+
+  if (!currentMatches && !previousMatches) {
     throw new WebhookSignatureError("INVALID_SIGNATURE", "Webhook signature verification failed.");
   }
 
-  return timestamp;
+  return {
+    timestamp,
+    keyId: currentMatches ? currentKey.id : previousKey?.id ?? currentKey.id,
+  };
 }
 
 function parseTimestampMs(timestamp: string): number {
@@ -191,4 +246,14 @@ function parseTimestampMs(timestamp: string): number {
   }
 
   return new Date(trimmed).getTime();
+}
+
+function parseExpiry(expiresAt: Date | number | string): number | null {
+  const timestamp =
+    expiresAt instanceof Date
+      ? expiresAt.getTime()
+      : typeof expiresAt === "number"
+        ? expiresAt
+        : new Date(expiresAt).getTime();
+  return Number.isFinite(timestamp) ? timestamp : null;
 }

@@ -3,6 +3,7 @@ import { Investment } from "../src/models/Investment.model";
 import { Transaction } from "../src/models/Transaction.model";
 import { VerifyPaymentService } from "../src/services/stellar/verify-payment.service";
 import { InvestmentStatus, TransactionStatus, TransactionType } from "../src/types/enums";
+import { createInvestmentFundingMemo } from "../src/utils/stellar-memo";
 
 interface MockResponseInit {
   ok: boolean;
@@ -56,9 +57,14 @@ function createTransaction(overrides: Partial<Transaction> = {}): Transaction {
   } as unknown as Transaction;
 }
 
-function successfulHorizonResponses(amount: string) {
+function successfulHorizonResponses(amount: string, investment: Investment) {
+  const memo = createInvestmentFundingMemo(investment.invoiceId, investment.id);
   return [
-    createMockResponse({ ok: true, status: 200, body: { successful: true } }),
+    createMockResponse({
+      ok: true,
+      status: 200,
+      body: { successful: true, memo_type: memo.type, memo: memo.value },
+    }),
     createMockResponse({
       ok: true,
       status: 200,
@@ -151,8 +157,8 @@ describe("VerifyPaymentService idempotency (transaction hash as dedup key)", () 
     const investment = context.addInvestment();
 
     context.fetchImplementation
-      .mockResolvedValueOnce(successfulHorizonResponses("100.0000")[0])
-      .mockResolvedValueOnce(successfulHorizonResponses("100.0000")[1]);
+      .mockResolvedValueOnce(successfulHorizonResponses("100.0000", investment)[0])
+      .mockResolvedValueOnce(successfulHorizonResponses("100.0000", investment)[1]);
 
     const result = await context.service.verifyPayment({
       investmentId: investment.id,
@@ -162,7 +168,16 @@ describe("VerifyPaymentService idempotency (transaction hash as dedup key)", () 
     expect(result.outcome).toBe("verified");
     expect(result.status).toBe(InvestmentStatus.CONFIRMED);
     expect(context.investmentStore.get(investment.id)?.transactionHash).toBe("hash-a");
+    const memo = createInvestmentFundingMemo(investment.invoiceId, investment.id);
+    expect(context.investmentStore.get(investment.id)).toMatchObject({
+      stellarMemoType: memo.type,
+      stellarMemo: memo.value,
+    });
     expect(context.transactions.get(investment.id)).toHaveLength(1);
+    expect(context.transactions.get(investment.id)?.[0]).toMatchObject({
+      stellarMemoType: memo.type,
+      stellarMemo: memo.value,
+    });
     expect(context.saveInvestment).toHaveBeenCalledTimes(1);
     expect(context.saveTransaction).toHaveBeenCalledTimes(1);
   });
@@ -174,8 +189,8 @@ describe("VerifyPaymentService idempotency (transaction hash as dedup key)", () 
     const stellarTxHash = "duplicate-hash";
 
     context.fetchImplementation
-      .mockResolvedValueOnce(successfulHorizonResponses("100.0000")[0])
-      .mockResolvedValueOnce(successfulHorizonResponses("100.0000")[1]);
+      .mockResolvedValueOnce(successfulHorizonResponses("100.0000", investment)[0])
+      .mockResolvedValueOnce(successfulHorizonResponses("100.0000", investment)[1]);
 
     const firstResult = await context.service.verifyPayment({
       investmentId: investment.id,
@@ -215,10 +230,10 @@ describe("VerifyPaymentService idempotency (transaction hash as dedup key)", () 
     const investmentB = context.addInvestment();
 
     context.fetchImplementation
-      .mockResolvedValueOnce(successfulHorizonResponses("100.0000")[0])
-      .mockResolvedValueOnce(successfulHorizonResponses("100.0000")[1])
-      .mockResolvedValueOnce(successfulHorizonResponses("100.0000")[0])
-      .mockResolvedValueOnce(successfulHorizonResponses("100.0000")[1]);
+      .mockResolvedValueOnce(successfulHorizonResponses("100.0000", investmentA)[0])
+      .mockResolvedValueOnce(successfulHorizonResponses("100.0000", investmentA)[1])
+      .mockResolvedValueOnce(successfulHorizonResponses("100.0000", investmentB)[0])
+      .mockResolvedValueOnce(successfulHorizonResponses("100.0000", investmentB)[1]);
 
     const resultA = await context.service.verifyPayment({
       investmentId: investmentA.id,

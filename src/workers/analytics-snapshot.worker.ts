@@ -56,7 +56,10 @@ export async function runAnalyticsSnapshotJob(dataSource: DataSource): Promise<v
  *
  * Returns a stop function that cancels the schedule. Call it on graceful shutdown.
  */
-export function scheduleAnalyticsSnapshotJob(dataSource: DataSource): { stop: () => void } {
+export function scheduleAnalyticsSnapshotJob(
+  dataSource: DataSource,
+  isMaintenanceMode: () => boolean = () => false
+): { stop: () => void } {
   // We use setInterval as a zero-dependency approach; for production use
   // node-cron or a proper scheduler. The interval is calculated to fire at
   // the next midnight UTC and then repeat every 24 hours.
@@ -75,6 +78,10 @@ export function scheduleAnalyticsSnapshotJob(dataSource: DataSource): { stop: ()
 
   async function runJob(): Promise<void> {
     if (stopped) return;
+    if (isMaintenanceMode()) {
+      logger.info("AnalyticsSnapshotJob: Skipped during maintenance mode");
+      return;
+    }
     try {
       await runAnalyticsSnapshotJob(dataSource);
     } catch {

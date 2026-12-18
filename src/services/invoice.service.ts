@@ -987,9 +987,9 @@ export class InvoiceService {
   }
 
   /**
-   * Generates a signed URL for an invoice document, verifying authorization.
+   * Returns an invoice document identifier after verifying access.
    */
-  async getDocumentUrl(input: {
+  async getDocumentHash(input: {
     invoiceId: string;
     requesterId?: string;
     requesterType?: string;
@@ -1029,8 +1029,7 @@ export class InvoiceService {
       }
     }
 
-    // This will generate the signed URL via Pinata API and log the attempt, throwing 503 on IPFS failure
-    return this.ipfsService.generateSignedUrl(invoice.ipfsHash);
+    return invoice.ipfsHash;
   }
 
   /**

@@ -17,6 +17,11 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT"
+      },
+      "adminApiKey": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-admin-key"
       }
     },
     "schemas": {
@@ -51,6 +56,33 @@
           },
           "message": {
             "type": "string"
+          }
+        }
+      },
+      "MaintenanceModeStatus": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "message",
+          "changedAt",
+          "changedBy"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": "string",
+            "nullable": true
+          },
+          "changedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "changedBy": {
+            "type": "string",
+            "nullable": true
           }
         }
       },
@@ -825,7 +857,25 @@
     "/api/v1/kyc/webhook": {
       "post": {
         "summary": "Process a KYC provider webhook",
-        "description": "Updates verification and user KYC state after validating the provider HMAC signature.",
+        "description": "Updates verification and user KYC state after validating `x-provider-signature` over `<x-webhook-timestamp>.<raw JSON body>`. During key rotation, the current and unexpired previous keys are accepted.",
+        "parameters": [
+          {
+            "name": "x-provider-signature",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "x-webhook-timestamp",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -848,6 +898,245 @@
     },
     "/api/v1/admin": {
       "description": "Administrative routes are defined under this prefix."
+    },
+    "/api/v1/admin/maintenance": {
+      "get": {
+        "summary": "Get maintenance mode status",
+        "description": "Returns the current maintenance state. Requires an admin API key or admin JWT and the configured admin IP allowlist.",
+        "security": [
+          {
+            "adminApiKey": []
+          },
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current maintenance state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "success",
+                    "data"
+                  ],
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/MaintenanceModeStatus"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Admin role or IP allowlist requirement not satisfied"
+          }
+        }
+      },
+      "put": {
+        "summary": "Set or clear maintenance mode",
+        "description": "Enables or disables maintenance mode and writes a structured audit log entry.",
+        "security": [
+          {
+            "adminApiKey": []
+          },
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "enabled"
+                ],
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "message": {
+                    "type": "string",
+                    "maxLength": 500
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Maintenance state updated"
+          },
+          "400": {
+            "description": "Invalid maintenance request"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Admin role or IP allowlist requirement not satisfied"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Clear maintenance mode",
+        "description": "Disables maintenance mode and writes a structured audit log entry.",
+        "security": [
+          {
+            "adminApiKey": []
+          },
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Maintenance mode cleared"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Admin role or IP allowlist requirement not satisfied"
+          }
+        }
+      }
+    },
+    "/api/v1/invoices/{id}/document": {
+      "get": {
+        "summary": "Issue a one-time invoice document download link",
+        "description": "Returns a persisted, short-lived download link bound to the authenticated user. Redeeming the link requires the same user and atomically consumes its download allowance.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Download link issued"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Invoice document access denied"
+          },
+          "404": {
+            "description": "Invoice document not found"
+          }
+        }
+      }
+    },
+    "/api/v1/investors/export": {
+      "post": {
+        "summary": "Issue an investor portfolio export link",
+        "description": "Creates a one-time JSON portfolio export bound to the authenticated investor.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Export link issued"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Investor account required"
+          }
+        }
+      }
+    },
+    "/api/v1/downloads/redeem": {
+      "get": {
+        "summary": "Redeem a download link",
+        "description": "Streams the file as an attachment. The authenticated user must match the link subject; expired, revoked, or consumed links are rejected.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "token",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Download file"
+          },
+          "401": {
+            "description": "Authentication required or invalid link"
+          },
+          "403": {
+            "description": "Link belongs to another user"
+          },
+          "410": {
+            "description": "Link expired, revoked, or already consumed"
+          }
+        }
+      }
+    },
+    "/api/v1/downloads/{jobId}": {
+      "delete": {
+        "summary": "Revoke a download link",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "jobId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Download link revoked"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Download link not found"
+          }
+        }
+      }
     },
     "/api/v1/invoices/{id}/escrow-status": {
       "get": {

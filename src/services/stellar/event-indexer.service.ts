@@ -9,6 +9,10 @@ import { SorobanIndexerCheckpoint } from "../../models/SorobanIndexerCheckpoint.
 import { InvestmentStatus, InvoiceStatus } from "../../types/enums";
 import type { DecodedSorobanEvent } from "../../types/soroban.types";
 import type { ContractEventBus } from "../contract-event-bus.service";
+import {
+  createInvestmentFundingMemo,
+  isInvestmentFundingMemo,
+} from "../../utils/stellar-memo";
 
 export interface EventIndexerServiceDependencies {
   contractIds: string[];
@@ -27,6 +31,7 @@ export interface EventIndexerServiceDependencies {
    * the previous behaviour exactly.
    */
   eventBus?: ContractEventBus;
+  isMaintenanceMode?: () => boolean;
 }
 
 export interface PollEventsOptions {
@@ -46,6 +51,7 @@ export class EventIndexerService {
   private readonly investmentRepository?: Repository<Investment>;
   private readonly lagAlertThresholdLedgers: number;
   private readonly eventBus?: ContractEventBus;
+  private readonly isMaintenanceMode: () => boolean;
   private intervalHandle: NodeJS.Timeout | null = null;
   private lastIndexedLedger = 0;
   private latestLedgerSeen = 0;
@@ -62,6 +68,7 @@ export class EventIndexerService {
     this.dataSource = dependencies.dataSource;
     this.lagAlertThresholdLedgers = dependencies.lagAlertThresholdLedgers ?? 100;
     this.eventBus = dependencies.eventBus;
+    this.isMaintenanceMode = dependencies.isMaintenanceMode ?? (() => false);
 
     if (dependencies.server) {
       this.rpcServer = dependencies.server;
@@ -334,9 +341,41 @@ export class EventIndexerService {
       ["fund_escrow", "fund", "investment_funded", "investment_confirmed"].includes(topic) &&
       investment.status === InvestmentStatus.PENDING
     ) {
+      const fundingMemo = createInvestmentFundingMemo(investment.invoiceId, investment.id);
+      const data =
+        event.data && typeof event.data === "object"
+          ? (event.data as Record<string, unknown>)
+          : {};
+      if ("memoType" in data) {
+        throw new Error("Soroban funding event contains a non-canonical memo_type field.");
+      }
+
+      const eventHasMemo = "memo_type" in data || "memo" in data;
+      if (
+        (eventHasMemo &&
+          !isInvestmentFundingMemo(
+            data.memo_type,
+            data.memo,
+            investment.invoiceId,
+            investment.id
+          )) ||
+        (((investment.stellarMemoType !== null && investment.stellarMemoType !== undefined) ||
+          (investment.stellarMemo !== null && investment.stellarMemo !== undefined)) &&
+          !isInvestmentFundingMemo(
+            investment.stellarMemoType,
+            investment.stellarMemo,
+            investment.invoiceId,
+            investment.id
+          ))
+      ) {
+        throw new Error("Soroban funding event memo does not match the investment.");
+      }
+
       investment.status = InvestmentStatus.CONFIRMED;
       investment.transactionHash = event.txHash;
       investment.fundingBlock = String(event.ledger);
+      investment.stellarMemoType = fundingMemo.type;
+      investment.stellarMemo = fundingMemo.value;
       await this.investmentRepository?.save(investment);
     }
 
@@ -533,6 +572,10 @@ export class EventIndexerService {
     });
 
     this.intervalHandle = setInterval(async () => {
+      if (this.isMaintenanceMode()) {
+        this.logger.info("Skipping Soroban event indexer cycle during maintenance mode");
+        return;
+      }
       if (this.pollInFlight) return;
       this.pollInFlight = true;
       try {

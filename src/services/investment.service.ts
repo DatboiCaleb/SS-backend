@@ -1,3 +1,4 @@
+import { randomUUID } from "crypto";
 import {
   DataSource,
   EntityManager,
@@ -21,6 +22,7 @@ import type { InvestmentNotifier } from "../lib/invoice-notifications";
 import { logger } from "../observability/logger";
 import { stroopsToXlm } from "../lib/stellar-format";
 import { truncateWalletAddress } from "../lib/kyc";
+import { createInvestmentFundingMemo } from "../utils/stellar-memo";
 
 // Formula for expected return:
 // Investor's share of the invoice face value (amount) proportional to their contribution to the fundable amount (netAmount).
@@ -499,13 +501,18 @@ export class InvestmentService {
 
             let investment: Investment;
             try {
+              const investmentId = randomUUID();
+              const fundingMemo = createInvestmentFundingMemo(invoiceId, investmentId);
               investment = await manager.save(
                 Investment,
                 manager.create(Investment, {
+                  id: investmentId,
                   invoiceId,
                   investorId,
                   investorWallet: walletAddress,
                   fundingBlock,
+                  stellarMemoType: fundingMemo.type,
+                  stellarMemo: fundingMemo.value,
                   investmentAmount: amount.toFixed(4),
                   expectedReturn: expectedReturn.toFixed(4),
                   status: InvestmentStatus.PENDING,
@@ -715,10 +722,15 @@ export class InvestmentService {
           const expectedReturn = amount.times(faceAmount.dividedBy(netAmount)).toDecimalPlaces(4);
 
           // 7. Create investment
+          const investmentId = randomUUID();
+          const fundingMemo = createInvestmentFundingMemo(invoiceId, investmentId);
           const investment = transactionalEntityManager.create(Investment, {
+            id: investmentId,
             invoiceId,
             investorId,
             investorWallet,
+            stellarMemoType: fundingMemo.type,
+            stellarMemo: fundingMemo.value,
             investmentAmount: amount.toFixed(4),
             expectedReturn: expectedReturn.toFixed(4),
             status: InvestmentStatus.PENDING,
