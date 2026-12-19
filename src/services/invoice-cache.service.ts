@@ -19,6 +19,8 @@ export interface InvoiceCacheOptions {
   schemaVersion?: string;
   maxEntries?: number;
   maxInFlight?: number;
+  now?: () => number;
+  sweepIntervalMs?: number;
   maxWaitersPerKey?: number;
   leaseMs?: number;
   waitTimeoutMs?: number;
@@ -52,6 +54,9 @@ interface MemoryCacheEntry {
 export class InvoiceCacheService {
   private readonly redis: Redis | null = null;
   private readonly memoryFallback = new Map<string, MemoryCacheEntry>();
+  private readonly now: () => number;
+  private readonly sweepIntervalMs: number;
+  private sweepTimer: ReturnType<typeof setInterval> | null = null;
   private readonly listTtlSeconds: number;
   private readonly detailTtlSeconds: number;
   private readonly enabled: boolean;
@@ -75,6 +80,8 @@ export class InvoiceCacheService {
     this.loadTimeoutMs = options.loadTimeoutMs ?? 3000;
     this.schemaVersion = options.schemaVersion ?? "2";
     this.maxEntries = options.maxEntries ?? 1000;
+    this.now = options.now ?? (() => Date.now());
+    this.sweepIntervalMs = options.sweepIntervalMs ?? 1000;
     this.listTtlSeconds = options.listTtlSeconds ?? 30;
     this.detailTtlSeconds = options.detailTtlSeconds ?? 60;
     this.enabled = options.enabled !== false;
@@ -141,6 +148,59 @@ export class InvoiceCacheService {
 
   public isEnabled(): boolean {
     return this.enabled;
+  }
+
+  public get memorySize(): number {
+    return this.memoryFallback.size;
+  }
+
+  /** Number of entries currently held in the local fallback. */
+  public get fallbackSize(): number {
+    return this.memoryFallback.size;
+  }
+
+  /** Alias used by diagnostics. */
+  public getFallbackSize(): number {
+    return this.memoryFallback.size;
+  }
+
+  public pruneExpired(): number {
+    let removed = 0;
+    for (const [entryKey, entry] of this.memoryFallback) {
+      if (this.now() >= entry.expiresAt) {
+        this.memoryFallback.delete(entryKey);
+        removed++;
+      }
+    }
+    if (this.memoryFallback.size === 0) this.closeSweeper();
+    return removed;
+  }
+
+  public evictExpired(): number {
+    return this.pruneExpired();
+  }
+
+  public sweepExpired(): number {
+    return this.pruneExpired();
+  }
+
+  public reapExpired(): number {
+    return this.pruneExpired();
+  }
+
+  private ensureSweeper(): void {
+    if (this.sweepTimer || this.sweepIntervalMs === 0 || !this.enabled) return;
+    this.sweepTimer = setInterval(() => {
+      this.pruneExpired();
+    }, this.sweepIntervalMs);
+    if (typeof this.sweepTimer.unref === "function") this.sweepTimer.unref();
+  }
+
+  private closeSweeper(): void {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
   }
 
   private context(sellerId: string, context?: CacheContext): CacheContext {
@@ -482,6 +542,10 @@ export class InvoiceCacheService {
     }
   }
 
+  close(): void {
+    this.closeSweeper();
+  }
+
   /**
    * Graceful disconnect on shutdown.
    */
@@ -510,7 +574,7 @@ export class InvoiceCacheService {
     }
     const entry = this.memoryFallback.get(key);
     if (!entry) return null;
-    if (Date.now() >= entry.expiresAt) {
+    if (this.now() >= entry.expiresAt) {
       this.memoryFallback.delete(key);
       return null;
     }
@@ -525,13 +589,14 @@ export class InvoiceCacheService {
     }
     if (!Number.isInteger(ttlSeconds) || ttlSeconds <= 0) throw new Error("Invalid cache TTL");
     for (const [entryKey, entry] of this.memoryFallback) {
-      if (Date.now() >= entry.expiresAt) this.memoryFallback.delete(entryKey);
+      if (this.now() >= entry.expiresAt) this.memoryFallback.delete(entryKey);
     }
     this.memoryFallback.delete(key);
     while (this.memoryFallback.size >= this.maxEntries) {
       this.memoryFallback.delete(this.memoryFallback.keys().next().value!);
     }
-    this.memoryFallback.set(key, { value, expiresAt: Date.now() + ttlSeconds * 1000 });
+    this.memoryFallback.set(key, { value, expiresAt: this.now() + ttlSeconds * 1000 });
+    this.ensureSweeper();
   }
 }
 
