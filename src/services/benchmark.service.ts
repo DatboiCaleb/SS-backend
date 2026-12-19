@@ -424,6 +424,53 @@ export class BenchmarkService {
   }
 
   /**
+   * Asynchronously recalculate a sector benchmark from the current invoice
+   * source state. Idempotent: re-running with the same source revision is a
+   * no-op thanks to the event id derived from that revision.
+   */
+  async recalculateBenchmark(sector: string): Promise<SectorBenchmark> {
+    return this.recalculateSectorBenchmark(sector);
+  }
+
+  async recalculateSectorBenchmark(sector: string): Promise<SectorBenchmark> {
+    const normalized = sector.trim().toLowerCase();
+    const invoices = await this.dataSource.getRepository(Invoice).find({
+      where: { category: normalized },
+    });
+    if (!invoices.length) {
+      throw new ServiceError("BENCHMARK_NOT_FOUND", `No invoices for sector "${normalized}"`, 404);
+    }
+
+    const yields = invoices.map((inv) => Number(inv.discountRate) || 0);
+    const avgYield = yields.reduce((a, b) => a + b, 0) / yields.length;
+    const defaultCount = invoices.filter(
+      (inv) => inv.status === InvoiceStatus.CANCELLED || inv.status === InvoiceStatus.REJECTED
+    ).length;
+    const defaultRate = (defaultCount / invoices.length) * 100;
+    const realizedDays = invoices
+      .map((inv) => scheduledTenorDays(inv))
+      .filter((d): d is number => d !== null);
+    const avgDays = realizedDays.length
+      ? realizedDays.reduce((a, b) => a + b, 0) / realizedDays.length
+      : 0;
+
+    const sourceRevision = invoices
+      .map((inv) => new Date(inv.updatedAt).getTime())
+      .reduce((a, b) => Math.max(a, b), 0);
+
+    return this.ingestBenchmarkUpdated({
+      sector: normalized,
+      avgYield: avgYield.toFixed(2),
+      avgDaysToSettle: avgDays.toFixed(2),
+      defaultRate: defaultRate.toFixed(2),
+      formulaVersion: "1",
+      datasetCutoff: new Date().toISOString(),
+      inputCount: invoices.length,
+      eventId: `recalc-${normalized}-${sourceRevision}`,
+    });
+  }
+
+  /**
    * Settlement time from the append-only status history, which is written in
    * the same transaction as the status change. Invoices that are not settled,
    * or that predate history recording, have no realized duration.
