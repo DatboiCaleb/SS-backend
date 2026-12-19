@@ -19,9 +19,7 @@ const KYC_DOCUMENT_TYPES = [
 
 const submitKycSchema = z.object({
   documentType: z.enum(KYC_DOCUMENT_TYPES, {
-    errorMap: () => ({
-      message: "documentType must be one of: passport, national_id, drivers_license, business, identity, address",
-    }),
+    message: "documentType must be one of: passport, national_id, drivers_license, business, identity, address",
   }),
   documentNumber: z.string().trim().min(1, "documentNumber is required").max(255),
   ipfsDocumentUrl: z.string().trim().url("ipfsDocumentUrl must be a valid URL"),
@@ -29,7 +27,7 @@ const submitKycSchema = z.object({
 
 const submitKycFlexibleSchema = z
   .object({
-    sellerDetails: z.record(z.unknown()).optional(),
+    sellerDetails: z.record(z.string(), z.unknown()).optional(),
     businessName: z.string().trim().max(255).optional(),
     companyName: z.string().trim().max(255).optional(),
     businessRegistrationNumber: z.string().trim().max(255).optional(),
@@ -48,7 +46,7 @@ const submitKycFlexibleSchema = z
     cids: z.array(z.string().trim().min(1)).optional(),
     ipfsCids: z.array(z.string().trim().min(1)).optional(),
     ipfsDocumentUrl: z.string().trim().optional(),
-    documents: z.union([z.record(z.unknown()), z.array(z.string().trim().min(1))]).optional(),
+    documents: z.union([z.record(z.string(), z.unknown()), z.array(z.string().trim().min(1))]).optional(),
     documentType: z.enum(KYC_DOCUMENT_TYPES).optional(),
     documentNumber: z.string().trim().max(255).optional(),
     verificationType: z.string().optional(),

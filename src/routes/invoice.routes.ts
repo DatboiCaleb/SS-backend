@@ -117,9 +117,7 @@ const getInvoicesQuerySchema = z.object({
 
 const calculateTermsSchema = z.object({
   faceValue: z.union([z.string().regex(/^\d+(\.\d{1,4})?$/), z.number().positive()], {
-    errorMap: () => ({
-      message: "faceValue must be a positive number or decimal string with max 4 decimal places",
-    }),
+    message: "faceValue must be a positive number or decimal string with max 4 decimal places",
   }),
   dueDate: z.coerce.date(),
   discountBps: z.coerce.number().int().min(0).max(10000),
@@ -137,9 +135,7 @@ const investSchema = z.object({
     }),
   amount: z
     .union([z.string().trim().regex(/^\d+(\.\d{1,4})?$/), z.number().positive()], {
-      errorMap: () => ({
-        message: "amount must be a positive decimal with at most 4 decimal places",
-      }),
+      message: "amount must be a positive decimal with at most 4 decimal places",
     })
     .transform((value) => String(value)),
   ledgerSequence: z.coerce.number().int().min(1).optional(),
