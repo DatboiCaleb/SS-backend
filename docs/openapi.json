@@ -4117,14 +4117,61 @@
         }
       }
     },
+    "/api/v1/benchmarks/methodologies": {
+      "get": {
+        "summary": "List benchmark methodologies",
+        "description": "Registered benchmark formula versions with their method, description and days-to-settle basis (issue #893).",
+        "responses": {
+          "200": { "description": "Formula versions, oldest first" }
+        }
+      }
+    },
+    "/api/v1/benchmarks/{sector}/snapshots": {
+      "get": {
+        "summary": "Benchmark snapshot history",
+        "description": "Append-only audit trail of every value published for the sector, newest first. Each snapshot carries its method, formula version, dataset cutoff, input count, content hash and integrityVerified; previousFormulaVersion marks methodology changes and superseded marks late events that were recorded but not published (issue #893).",
+        "parameters": [
+          { "name": "sector", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "page", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "default": 1 } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } }
+        ],
+        "responses": {
+          "200": { "description": "{ entries, total, page, limit }" }
+        }
+      }
+    },
+    "/api/v1/benchmarks/{sector}/snapshots/{snapshotId}": {
+      "get": {
+        "summary": "Read one benchmark snapshot",
+        "description": "A historical benchmark exactly as published, with its methodology and an integrity check of its content hash (issue #893).",
+        "parameters": [
+          { "name": "sector", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "snapshotId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "200": { "description": "Snapshot" },
+          "404": { "description": "BENCHMARK_SNAPSHOT_NOT_FOUND" }
+        }
+      }
+    },
     "/api/v1/benchmarks/{sector}": {
       "get": {
         "summary": "Read sector benchmarks",
+        "description": "Current benchmark for the sector from the highest registered formula version, or from formula_version when given. The methodology object identifies the method, formula version, dataset cutoff, input count and source snapshot (issue #893).",
         "parameters": [
           {
             "name": "sector",
             "in": "path",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "formula_version",
+            "in": "query",
+            "required": false,
+            "description": "Read the values of a specific registered formula version.",
             "schema": {
               "type": "string"
             }
