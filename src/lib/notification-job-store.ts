@@ -65,6 +65,15 @@ export interface RecoverLeasesOptions {
   leaseMs: number;
 }
 
+/** Bounded queue-depth/age snapshot for operational metrics (#1011). */
+export interface NotificationQueueStats {
+  pending: number;
+  processing: number;
+  dead: number;
+  /** Age in seconds of the oldest still-waiting job, or null when none is pending. */
+  oldestPendingAgeSeconds: number | null;
+}
+
 export interface NotificationJobStore {
   /** Persists a stable job. Returns false when the identity already exists. */
   create(job: NewNotificationJob): Promise<boolean>;
@@ -102,6 +111,8 @@ export interface NotificationJobStore {
   pruneDeadLetters(olderThan: Date): Promise<number>;
   /** Pending + processing jobs, used for drain and health reporting. */
   countActive(): Promise<number>;
+  /** Queue depth per state and oldest-pending age, for operational metrics (#1011). */
+  getQueueStats(now: Date): Promise<NotificationQueueStats>;
 }
 
 /** Deep-enough copy so callers cannot mutate persisted job state. */
@@ -346,6 +357,32 @@ export class InMemoryNotificationJobStore implements NotificationJobStore {
       if (job.status === "pending" || job.status === "processing") count += 1;
     }
     return count;
+  }
+
+  async getQueueStats(now: Date): Promise<NotificationQueueStats> {
+    let pending = 0;
+    let processing = 0;
+    let dead = 0;
+    let oldestPendingAt: number | null = null;
+    for (const job of this.jobs.values()) {
+      if (job.status === "pending") {
+        pending += 1;
+        if (oldestPendingAt === null || job.nextAttemptAt.getTime() < oldestPendingAt) {
+          oldestPendingAt = job.nextAttemptAt.getTime();
+        }
+      } else if (job.status === "processing") {
+        processing += 1;
+      } else if (job.status === "dead") {
+        dead += 1;
+      }
+    }
+    return {
+      pending,
+      processing,
+      dead,
+      oldestPendingAgeSeconds:
+        oldestPendingAt === null ? null : Math.max(0, (now.getTime() - oldestPendingAt) / 1000),
+    };
   }
 
   /** Test/observability helper: inspect a job without claiming it. */

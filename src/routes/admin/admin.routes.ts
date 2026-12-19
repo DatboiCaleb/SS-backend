@@ -49,6 +49,10 @@ import { createMaintenanceRouter } from "./maintenance.routes";
 import type { MaintenanceModeService } from "@/services/maintenance-mode.service";
 import type { WaitlistService } from "@/services/waitlist.service";
 import type { NotificationDispatcher } from "@/lib/notification-dispatcher";
+import { createIndexerControlRouter } from "./indexer-control.routes";
+import type { EventIndexerService } from "@/services/stellar/event-indexer.service";
+import { createWorkerHealthRouter } from "./worker-health.routes";
+import type { WorkerHealthRegistry } from "@/observability/worker-health";
 
 export interface AdminRouterDependencies {
   dataSource: DataSource;
@@ -77,6 +81,10 @@ export interface AdminRouterDependencies {
   logger?: typeof logger;
   /** Optional: submits approved pool rebalances (issue #900). Without it, execute returns 503. */
   poolRebalanceExecutor?: PoolRebalanceExecutor;
+  /** Optional: enables /indexer pause/resume controls (issue #1013). */
+  eventIndexer?: EventIndexerService;
+  /** Optional: enables /workers/health diagnostics (issue #1010). */
+  workerHealthRegistry?: WorkerHealthRegistry;
 }
 
 interface ExtensionReviewBody {
@@ -139,6 +147,8 @@ export function createAdminRouter({
   maintenanceMode,
   logger: appLogger = logger,
   poolRebalanceExecutor,
+  eventIndexer,
+  workerHealthRegistry,
 }: AdminRouterDependencies): Router {
   const router = Router();
 
@@ -175,6 +185,14 @@ export function createAdminRouter({
 
   if (maintenanceMode) {
     router.use("/maintenance", createMaintenanceRouter(maintenanceMode, appLogger));
+  }
+
+  if (eventIndexer) {
+    router.use("/indexer", createIndexerControlRouter(eventIndexer));
+  }
+
+  if (workerHealthRegistry) {
+    router.use("/workers/health", createWorkerHealthRouter(workerHealthRegistry));
   }
 
   router.post("/approve-kyc", (req, res) => {
