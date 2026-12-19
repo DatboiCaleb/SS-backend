@@ -377,14 +377,32 @@ export class BenchmarkService {
 
   /** Audit trail: every snapshot recorded for a sector, newest first. */
   async listSnapshots(sector: string, page = 1, limit = 20): Promise<BenchmarkSnapshotPage> {
-    const [rows, total] = await this.dataSource
-      .getRepository(SectorBenchmarkSnapshot)
-      .findAndCount({
-        where: { sector: sector.trim().toLowerCase() },
-        order: { createdAt: "DESC" },
-        skip: (page - 1) * limit,
-        take: limit,
-      });
+    const where = { sector: sector.trim().toLowerCase() };
+    const repo = this.dataSource.getRepository(SectorBenchmarkSnapshot) as {
+      findAndCount?: (options: unknown) => Promise<[SectorBenchmarkSnapshot[], number]>;
+      find?: (options: unknown) => Promise<SectorBenchmarkSnapshot[]>;
+      count?: (options: unknown) => Promise<number>;
+    };
+    let rows: SectorBenchmarkSnapshot[];
+    let total: number;
+    const options = {
+      where,
+      order: { createdAt: "DESC" },
+      skip: (page - 1) * limit,
+      take: limit,
+    };
+    if (typeof repo.findAndCount === "function") {
+      [rows, total] = await repo.findAndCount(options);
+    } else if (typeof repo.find === "function") {
+      rows = await repo.find(options);
+      total =
+        typeof repo.count === "function"
+          ? await repo.count({ where })
+          : rows.length;
+    } else {
+      rows = [];
+      total = 0;
+    }
     return { entries: rows.map(toSnapshotView), total, page, limit };
   }
 

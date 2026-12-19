@@ -152,6 +152,22 @@ function createFakeDataSource(entities: MockEntities): DataSource {
           createQueryBuilder: () => snapshotQueryBuilder(),
           findOne: async (options: { where: { snapshotDate: string } }) =>
             entities.snapshots.get(options.where.snapshotDate) ?? null,
+          find: async (options: any) => {
+            const where = options?.where ?? {};
+            let dateValues: string[] | null = null;
+            const sd = where.snapshotDate;
+            if (Array.isArray(sd)) dateValues = sd;
+            else if (sd && Array.isArray(sd._value)) dateValues = sd._value;
+            else if (typeof sd === "string") dateValues = [sd];
+            const rows = Array.from(entities.snapshots.values()).filter((snap) => {
+              if (dateValues) return dateValues.includes(snap.snapshotDate);
+              return Object.entries(where).every(([k, v]) => (snap as any)[k] === v);
+            });
+            if (options?.select?.snapshotDate) {
+              return rows.map((snap) => ({ snapshotDate: snap.snapshotDate })) as any;
+            }
+            return rows;
+          },
           create: (data: Partial<AnalyticsSnapshot>) => ({
             ...data,
             createdAt: new Date(),

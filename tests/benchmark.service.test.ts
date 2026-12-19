@@ -72,9 +72,20 @@ function createFakeDataSource(
         };
       }
       if (entity === SectorBenchmarkSnapshot) {
+        const applyOptions = (opts: any) => {
+          let result = snapshots.filter((s) => matches(s, opts?.where ?? {}));
+          if (opts?.order?.createdAt === "DESC") result = [...result].reverse();
+          if (typeof opts?.skip === "number") result = result.slice(opts.skip);
+          if (typeof opts?.take === "number") result = result.slice(0, opts.take);
+          return result;
+        };
         return {
           findOneBy: async (where: Partial<SectorBenchmarkSnapshot>) =>
             snapshots.find((s) => matches(s, where)) ?? null,
+          find: async (opts: any) => applyOptions(opts),
+          count: async (opts: any) =>
+            snapshots.filter((s) => matches(s, opts?.where ?? {})).length,
+          findAndCount: async (opts: any) => [applyOptions(opts), snapshots.filter((s) => matches(s, opts?.where ?? {})).length],
           create: (data: Partial<SectorBenchmarkSnapshot>) => ({ ...data }) as SectorBenchmarkSnapshot,
           save: async (row: SectorBenchmarkSnapshot) => {
             const full = {
