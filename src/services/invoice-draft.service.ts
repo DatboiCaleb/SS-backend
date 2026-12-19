@@ -170,6 +170,10 @@ export class InvoiceDraftService {
         revision: saved.revision,
       });
 
+      // Surface the parsed document to callers (DB stores a serialized string
+      // for SQLite compatibility).
+      saved.draftData = cleanedDraftData as unknown as Record<string, unknown>;
+
       return saved;
     } else {
       // Create new draft with revision 1
@@ -192,6 +196,10 @@ export class InvoiceDraftService {
           sellerWallet,
           revision: saved.revision,
         });
+
+        // Surface the parsed document to callers (DB stores a serialized string
+        // for SQLite compatibility).
+        saved.draftData = cleanedDraftData as unknown as Record<string, unknown>;
 
         return saved;
       } catch (err: unknown) {
