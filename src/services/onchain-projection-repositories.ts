@@ -142,6 +142,9 @@ export function createCurveMigrationRepository(
     async findByKeyId(keyId) {
       return repo().find({ where: { keyId }, order: { proposedAt: "DESC" } });
     },
+    async findByProposalId(proposalId) {
+      return repo().findOne({ where: { proposalId } });
+    },
     async recordProposal(input: CurveMigrationProposalInput) {
       const existing = await repo().findOne({ where: { proposalId: input.proposalId } });
       if (existing) return existing;
@@ -151,6 +154,9 @@ export function createCurveMigrationRepository(
           keyId: input.keyId,
           proposalId: input.proposalId,
           contractAddress: input.contractAddress,
+          creatorId: input.creatorId ?? null,
+          creatorWallet: input.creatorWallet ?? null,
+          keyConfigVersion: input.keyConfigVersion ?? 0,
           status: "pending",
           proposedParams: input.proposedParams,
           timelockExpiry: input.timelockExpiry,
@@ -163,6 +169,9 @@ export function createCurveMigrationRepository(
     async recordExecution(proposalId: string, input: CurveMigrationExecutionInput) {
       const migration = await repo().findOne({ where: { proposalId } });
       if (!migration) return null;
+
+      // One terminal outcome: only pending proposals may execute.
+      if (migration.status !== "pending") return migration;
 
       migration.status = "executed";
       migration.appliedParams = input.appliedParams;

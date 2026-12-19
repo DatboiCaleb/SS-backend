@@ -208,11 +208,14 @@ function buildApp(overrides: {
         async findByKeyId() {
           return overrides.migrations ?? [];
         },
+        async findByProposalId(proposalId: string) {
+          return (overrides.migrations ?? []).find((m) => m.proposalId === proposalId) ?? null;
+        },
         async recordProposal() {
           return null;
         },
-        async recordExecution() {
-          return null;
+        async recordExecution(proposalId: string) {
+          return (overrides.migrations ?? []).find((m) => m.proposalId === proposalId) ?? null;
         },
       },
       now: () => new Date("2026-01-01T12:00:00.000Z"),
