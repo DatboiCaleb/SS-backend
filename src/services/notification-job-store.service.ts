@@ -10,6 +10,7 @@ import {
   type NewNotificationJob,
   type NotificationJob,
   type NotificationJobStore,
+  type NotificationQueueStats,
   type RecoverLeasesOptions,
 } from "../lib/notification-job-store";
 import { NotificationDispatchJob } from "../models/NotificationDispatchJob.model";
@@ -298,6 +299,28 @@ export class TypeOrmNotificationJobStore implements NotificationJobStore {
       .createQueryBuilder("job")
       .where("job.status IN (:...statuses)", { statuses: ["pending", "processing"] })
       .getCount();
+  }
+
+  async getQueueStats(now: Date): Promise<NotificationQueueStats> {
+    const [pending, processing, dead, oldestPending] = await Promise.all([
+      this.repository.count({ where: { status: "pending" } }),
+      this.repository.count({ where: { status: "processing" } }),
+      this.repository.count({ where: { status: "dead" } }),
+      this.repository
+        .createQueryBuilder("job")
+        .where("job.status = :status", { status: "pending" })
+        .orderBy("job.next_attempt_at", "ASC")
+        .limit(1)
+        .getOne(),
+    ]);
+    return {
+      pending,
+      processing,
+      dead,
+      oldestPendingAgeSeconds: oldestPending
+        ? Math.max(0, (now.getTime() - oldestPending.nextAttemptAt.getTime()) / 1000)
+        : null,
+    };
   }
 }
 

@@ -31,6 +31,7 @@ import {
   unlessDispatched,
 } from "./lib/notification-dispatcher";
 import { createNotificationJobStore } from "./services/notification-job-store.service";
+import { scheduleNotificationQueueMetricsJob } from "./workers/queue-metrics-reporter.worker";
 import { createInvestmentNotifier, createInvestorDirectory } from "./lib/invoice-notifications";
 import { Invoice } from "./models/Invoice.model";
 import { createIPFSService } from "./services/ipfs.service";
@@ -131,13 +132,20 @@ export async function bootstrap(): Promise<{
   // so transitions are validated, recorded and notified the same way.
   // Funded, settled, rejected and approved events fan out through the queued
   // dispatcher; the seller effect still covers every other status change.
+  const notificationJobStore = createNotificationJobStore(dataSource);
   const notificationDispatcher = new NotificationDispatcher({
     store: createDedupedNotificationStore(dataSource),
     investors: createInvestorDirectory(dataSource),
     // #772: jobs, retry state and dead letters survive a process restart.
-    jobs: createNotificationJobStore(dataSource),
+    jobs: notificationJobStore,
     logger,
   });
+  // #1011: queue depth and oldest-pending age for the notification job store.
+  const queueMetricsReporter = scheduleNotificationQueueMetricsJob(
+    notificationJobStore,
+    metricsRegistry,
+    { logger }
+  );
   // Resume jobs persisted by a previous process (including retries that were
   // scheduled before it stopped) without delaying HTTP startup.
   void notificationDispatcher.recover().catch((error) => {
@@ -559,6 +567,7 @@ export async function bootstrap(): Promise<{
     }
     void maturityWorker.stop();
     snapshotScheduler.stop();
+    queueMetricsReporter.stop();
     subscriptionExpiryScheduler.stop();
     subscriptionGraceScheduler.stop();
     listingExpirySweep.stop();
