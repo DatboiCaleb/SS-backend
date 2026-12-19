@@ -72,8 +72,29 @@ class SecondsHistogram {
   }
 }
 
+/** Persisted job families with queue depth/age metrics (#1011). Bounded, fixed set — never a job or user id. */
+export type JobQueueFamily = "notification";
+export type JobQueueState = "pending" | "processing" | "dead";
+const JOB_QUEUE_FAMILIES: JobQueueFamily[] = ["notification"];
+const JOB_QUEUE_STATES: JobQueueState[] = ["pending", "processing", "dead"];
+
 export class MetricsRegistry {
   private depthSnapshotLagSeconds = 0;
+  private readonly jobQueueDepth = new Map<string, number>();
+  private readonly jobQueueOldestPendingAgeSeconds = new Map<JobQueueFamily, number>();
+
+  /** Current count of jobs in `state` for `family` (#1011). */
+  setJobQueueDepth(family: JobQueueFamily, state: JobQueueState, count: number): void {
+    this.jobQueueDepth.set(`${family}|${state}`, Number.isFinite(count) ? Math.max(0, count) : 0);
+  }
+
+  /** Age in seconds of the oldest job still waiting to run, or 0 when none is pending. */
+  setJobQueueOldestPendingAgeSeconds(family: JobQueueFamily, seconds: number): void {
+    this.jobQueueOldestPendingAgeSeconds.set(
+      family,
+      Number.isFinite(seconds) ? Math.max(0, seconds) : 0
+    );
+  }
 
   setDepthSnapshotLagSeconds(seconds: number): void {
     this.depthSnapshotLagSeconds = Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
@@ -197,6 +218,7 @@ export class MetricsRegistry {
     }
 
     lines.push(...this.renderSettlementMetrics());
+    lines.push(...this.renderJobQueueMetrics());
 
     lines.push(
       "# HELP stellarsettle_process_uptime_seconds Process uptime in seconds.",
@@ -255,6 +277,36 @@ export class MetricsRegistry {
         "Seconds between a settlement's due date and the start of its processing."
       )
     );
+
+    return lines;
+  }
+
+  private renderJobQueueMetrics(): string[] {
+    const lines = [
+      "# HELP stellarsettle_job_queue_depth Persisted jobs currently in each state, by job family.",
+      "# TYPE stellarsettle_job_queue_depth gauge",
+    ];
+    for (const family of JOB_QUEUE_FAMILIES) {
+      for (const state of JOB_QUEUE_STATES) {
+        lines.push(
+          `stellarsettle_job_queue_depth{family="${family}",state="${state}"} ${
+            this.jobQueueDepth.get(`${family}|${state}`) ?? 0
+          }`
+        );
+      }
+    }
+
+    lines.push(
+      "# HELP stellarsettle_job_queue_oldest_pending_age_seconds Age in seconds of the oldest pending job, by job family.",
+      "# TYPE stellarsettle_job_queue_oldest_pending_age_seconds gauge"
+    );
+    for (const family of JOB_QUEUE_FAMILIES) {
+      lines.push(
+        `stellarsettle_job_queue_oldest_pending_age_seconds{family="${family}"} ${
+          this.jobQueueOldestPendingAgeSeconds.get(family) ?? 0
+        }`
+      );
+    }
 
     return lines;
   }
