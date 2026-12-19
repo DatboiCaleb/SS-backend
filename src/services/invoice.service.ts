@@ -731,42 +731,6 @@ export class InvoiceService {
    */
   async publishInvoice(input: PublishInvoiceInput): Promise<InvoiceDTO> {
     try {
-      if (this.dataSource) {
-        const transition = await this.dataSource.transaction(async (manager) => {
-          const invoice = await manager.findOne(Invoice, {
-            where: { id: input.invoiceId },
-            relations: ["seller"],
-            lock: this.invoiceWriteLock(),
-          });
-          if (!invoice) throw new ServiceError("invoice_not_found", "Invoice not found", 404);
-          if (invoice.sellerId !== input.sellerId) {
-            throw new ServiceError(
-              "unauthorized_invoice_access",
-              "You can only publish your own invoices",
-              403
-            );
-          }
-          const seller = invoice.seller as unknown as User;
-          if (!seller || seller.kycStatus !== KYCStatus.APPROVED) {
-            throw new ServiceError(
-              "kyc_approval_required",
-              "KYC approval is required to publish invoices",
-              403
-            );
-          }
-          return this.stateMachine.transition(
-            entityManagerTransitionStore(manager),
-            invoice,
-            InvoiceStatus.PUBLISHED,
-            {
-              actor: { role: "seller", id: input.sellerId, wallet: seller.stellarAddress },
-              trigger: "seller_published",
-            }
-          );
-        });
-        await this.stateMachine.dispatch(transition);
-        return this.toDTO(transition.invoice);
-      }
       const invoice = await this.invoiceRepository.findOne({
         where: { id: input.invoiceId },
         relations: ["seller"],
@@ -793,6 +757,39 @@ export class InvoiceService {
           "KYC approval is required to publish invoices",
           403
         );
+      }
+
+      // Pre-publish validation (run outside the transaction so the error
+      // propagates as a ServiceError instead of being wrapped).
+      const validationErrors = validateInvoiceForPublish(invoice);
+      if (validationErrors.length > 0) {
+        throw new ServiceError(
+          "invoice_not_publishable",
+          `Invoice failed pre-publish validation: ${validationErrors.map((e) => e.message).join(" ")}`,
+          422
+        );
+      }
+
+      if (this.dataSource) {
+        const transition = await this.dataSource.transaction(async (manager) => {
+          const current = await manager.findOne(Invoice, {
+            where: { id: input.invoiceId },
+            relations: ["seller"],
+            lock: this.invoiceWriteLock(),
+          });
+          if (!current) throw new ServiceError("invoice_not_found", "Invoice not found", 404);
+          return this.stateMachine.transition(
+            entityManagerTransitionStore(manager),
+            current,
+            InvoiceStatus.PUBLISHED,
+            {
+              actor: { role: "seller", id: input.sellerId, wallet: seller.stellarAddress },
+              trigger: "seller_published",
+            }
+          );
+        });
+        await this.stateMachine.dispatch(transition);
+        return this.toDTO(transition.invoice);
       }
 
       // Graph, ownership and pre-publish validation are all enforced by the

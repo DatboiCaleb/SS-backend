@@ -27,6 +27,7 @@ describe("InvoiceService", () => {
       dueDate: new Date("2024-12-31"),
       ipfsHash: null,
       riskScore: null,
+      uploadComplete: true,
       status: InvoiceStatus.DRAFT,
       smartContractId: null,
       createdAt: new Date(),

@@ -117,7 +117,9 @@ export function createWalletRateLimiter(config: WalletRateLimitConfig, name: str
 
 // For testing: clear in-memory stores and cleanup intervals.
 export function resetRateLimitStores(): void {
-  stores.clear();
+  for (const store of stores.values()) {
+    store.clear();
+  }
   for (const timer of cleanupTimers) {
     clearInterval(timer);
   }

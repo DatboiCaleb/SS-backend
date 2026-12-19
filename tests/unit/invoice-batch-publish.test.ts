@@ -28,6 +28,7 @@ function draftInvoice(id: string, overrides: Partial<Invoice> = {}): Invoice {
     dueDate: futureDate(48),
     ipfsHash: "QmTestHash",
     riskScore: null,
+    uploadComplete: true,
     status: InvoiceStatus.DRAFT,
     smartContractId: null,
     createdAt: new Date(),

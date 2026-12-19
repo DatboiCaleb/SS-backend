@@ -241,7 +241,7 @@ describe("FeeScheduleService", () => {
       app.use(express.json());
       const controller = new FeeScheduleController(feeScheduleService);
       app.put("/fees", (req, res, next) => {
-        (req as any).user = { id: "admin", role: "admin" };
+        (req as any).user = { id: "admin", role: "admin", stellarAddress: "GDADMINWALLET" };
         void controller.updateFeeSchedule(req as never, res, next);
       });
       app.use(createErrorMiddleware(logger));

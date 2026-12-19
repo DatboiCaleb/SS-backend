@@ -130,7 +130,10 @@ export class InvoiceDraftService {
       }
 
       // Update existing draft atomically
-      existingDraft.draftData = cleanedDraftData;
+      existingDraft.draftData = JSON.stringify(cleanedDraftData) as unknown as Record<
+        string,
+        unknown
+      >;
       existingDraft.lastSavedAt = new Date();
       existingDraft.expiresAt = expiresAt;
 
@@ -172,7 +175,7 @@ export class InvoiceDraftService {
         id,
         sellerId,
         sellerWallet,
-        draftData: cleanedDraftData,
+        draftData: JSON.stringify(cleanedDraftData) as unknown as Record<string, unknown>,
         revision: 1,
         lastSavedAt: new Date(),
         expiresAt,
