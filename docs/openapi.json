@@ -1069,6 +1069,72 @@
           }
         },
         "required": ["wallet", "tourCompleted"]
+      },
+      "BenchmarkSource": {
+        "type": "object",
+        "description": "Source dataset and immutable reference behind a benchmark valuation (issue #1022).",
+        "required": ["dataset", "reference", "datasetCutoff", "eventId"],
+        "properties": {
+          "dataset": { "type": "string", "enum": ["invoice_settlements"] },
+          "reference": { "type": "string", "nullable": true, "description": "Snapshot id that produced the valuation." },
+          "datasetCutoff": { "type": "string", "format": "date-time", "nullable": true, "description": "Latest source data timestamp considered." },
+          "eventId": { "type": "string", "nullable": true, "description": "BenchmarkUpdated event id that published the value." }
+        }
+      },
+      "SectorBenchmark": {
+        "type": "object",
+        "description": "Sector benchmark valuation with a stable as-of timestamp, calculation time, methodology version and source (issues #893, #1022).",
+        "required": ["sector", "avgYield", "avgDaysToSettle", "defaultRate", "sampleCount", "updatedAt", "asOf", "calculatedAt", "methodologyVersion", "source", "methodology"],
+        "properties": {
+          "sector": { "type": "string" },
+          "avgYield": { "type": "string" },
+          "avgDaysToSettle": { "type": "string" },
+          "defaultRate": { "type": "string" },
+          "sampleCount": { "type": "integer" },
+          "updatedAt": { "type": "string", "format": "date-time" },
+          "asOf": { "type": "string", "format": "date-time", "description": "Stable as-of timestamp of the underlying data: datasetCutoff when recorded, otherwise calculatedAt." },
+          "calculatedAt": { "type": "string", "format": "date-time", "description": "When the valuation snapshot was calculated/published." },
+          "methodologyVersion": { "type": "string", "description": "Registered formula version that produced the value." },
+          "source": { "$ref": "#/components/schemas/BenchmarkSource" },
+          "methodology": {
+            "type": "object",
+            "properties": {
+              "method": { "type": "string" },
+              "formulaVersion": { "type": "string" },
+              "datasetCutoff": { "type": "string", "format": "date-time", "nullable": true },
+              "inputCount": { "type": "integer" },
+              "snapshotId": { "type": "string", "nullable": true },
+              "description": { "type": "string" },
+              "daysToSettleBasis": { "type": "string", "enum": ["realized", "unspecified"] }
+            }
+          }
+        }
+      },
+      "BenchmarkSnapshot": {
+        "type": "object",
+        "description": "Immutable benchmark snapshot with valuation metadata (issues #893, #1022).",
+        "required": ["id", "sector", "method", "formulaVersion", "datasetCutoff", "inputCount", "avgYield", "avgDaysToSettle", "defaultRate", "sourceEventId", "previousFormulaVersion", "superseded", "contentHash", "integrityVerified", "createdAt", "asOf", "calculatedAt", "methodologyVersion", "source"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "sector": { "type": "string" },
+          "method": { "type": "string" },
+          "formulaVersion": { "type": "string" },
+          "datasetCutoff": { "type": "string", "format": "date-time", "nullable": true },
+          "inputCount": { "type": "integer" },
+          "avgYield": { "type": "string" },
+          "avgDaysToSettle": { "type": "string" },
+          "defaultRate": { "type": "string" },
+          "sourceEventId": { "type": "string", "nullable": true },
+          "previousFormulaVersion": { "type": "string", "nullable": true },
+          "superseded": { "type": "boolean" },
+          "contentHash": { "type": "string" },
+          "integrityVerified": { "type": "boolean" },
+          "createdAt": { "type": "string", "format": "date-time" },
+          "asOf": { "type": "string", "format": "date-time" },
+          "calculatedAt": { "type": "string", "format": "date-time" },
+          "methodologyVersion": { "type": "string" },
+          "source": { "$ref": "#/components/schemas/BenchmarkSource" }
+        }
       }
     }
   },
@@ -4193,27 +4259,61 @@
     "/api/v1/benchmarks/{sector}/snapshots": {
       "get": {
         "summary": "Benchmark snapshot history",
-        "description": "Append-only audit trail of every value published for the sector, newest first. Each snapshot carries its method, formula version, dataset cutoff, input count, content hash and integrityVerified; previousFormulaVersion marks methodology changes and superseded marks late events that were recorded but not published (issue #893).",
+        "description": "Append-only audit trail of every value published for the sector, newest first. Each snapshot carries its method, formula version, dataset cutoff, input count, content hash and integrityVerified; previousFormulaVersion marks methodology changes and superseded marks late events that were recorded but not published (issue #893). Entries also expose asOf, calculatedAt, methodologyVersion and source (issue #1022).",
         "parameters": [
           { "name": "sector", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "page", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "default": 1 } },
           { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } }
         ],
         "responses": {
-          "200": { "description": "{ entries, total, page, limit }" }
+          "200": {
+            "description": "{ entries, total, page, limit }",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean" },
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "entries": { "type": "array", "items": { "$ref": "#/components/schemas/BenchmarkSnapshot" } },
+                        "total": { "type": "integer" },
+                        "page": { "type": "integer" },
+                        "limit": { "type": "integer" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     },
     "/api/v1/benchmarks/{sector}/snapshots/{snapshotId}": {
       "get": {
         "summary": "Read one benchmark snapshot",
-        "description": "A historical benchmark exactly as published, with its methodology and an integrity check of its content hash (issue #893).",
+        "description": "A historical benchmark exactly as published, with its methodology, stable asOf timestamp, calculation time, methodologyVersion and source, plus an integrity check of its content hash (issues #893, #1022).",
         "parameters": [
           { "name": "sector", "in": "path", "required": true, "schema": { "type": "string" } },
           { "name": "snapshotId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
         ],
         "responses": {
-          "200": { "description": "Snapshot" },
+          "200": {
+            "description": "Snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean" },
+                    "data": { "$ref": "#/components/schemas/BenchmarkSnapshot" }
+                  }
+                }
+              }
+            }
+          },
           "404": { "description": "BENCHMARK_SNAPSHOT_NOT_FOUND" }
         }
       }
@@ -4221,7 +4321,7 @@
     "/api/v1/benchmarks/{sector}": {
       "get": {
         "summary": "Read sector benchmarks",
-        "description": "Current benchmark for the sector from the highest registered formula version, or from formula_version when given. The methodology object identifies the method, formula version, dataset cutoff, input count and source snapshot (issue #893).",
+        "description": "Current benchmark for the sector from the highest registered formula version, or from formula_version when given. The methodology object identifies the method, formula version, dataset cutoff, input count and source snapshot (issue #893). Responses also include a stable asOf timestamp (datasetCutoff when recorded, otherwise calculatedAt), calculatedAt, methodologyVersion and source (dataset, reference, datasetCutoff, eventId); asOf never implies freshness beyond the source data (issue #1022).",
         "parameters": [
           {
             "name": "sector",
@@ -4247,7 +4347,11 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean" },
+                    "data": { "$ref": "#/components/schemas/SectorBenchmark" }
+                  }
                 }
               }
             }
