@@ -49,6 +49,8 @@ import { createMaintenanceRouter } from "./maintenance.routes";
 import type { MaintenanceModeService } from "@/services/maintenance-mode.service";
 import type { WaitlistService } from "@/services/waitlist.service";
 import type { NotificationDispatcher } from "@/lib/notification-dispatcher";
+import { createIndexerControlRouter } from "./indexer-control.routes";
+import type { EventIndexerService } from "@/services/stellar/event-indexer.service";
 
 export interface AdminRouterDependencies {
   dataSource: DataSource;
@@ -77,6 +79,8 @@ export interface AdminRouterDependencies {
   logger?: typeof logger;
   /** Optional: submits approved pool rebalances (issue #900). Without it, execute returns 503. */
   poolRebalanceExecutor?: PoolRebalanceExecutor;
+  /** Optional: enables /indexer pause/resume controls (issue #1013). */
+  eventIndexer?: EventIndexerService;
 }
 
 interface ExtensionReviewBody {
@@ -139,6 +143,7 @@ export function createAdminRouter({
   maintenanceMode,
   logger: appLogger = logger,
   poolRebalanceExecutor,
+  eventIndexer,
 }: AdminRouterDependencies): Router {
   const router = Router();
 
@@ -175,6 +180,10 @@ export function createAdminRouter({
 
   if (maintenanceMode) {
     router.use("/maintenance", createMaintenanceRouter(maintenanceMode, appLogger));
+  }
+
+  if (eventIndexer) {
+    router.use("/indexer", createIndexerControlRouter(eventIndexer));
   }
 
   router.post("/approve-kyc", (req, res) => {

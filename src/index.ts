@@ -400,6 +400,39 @@ export async function bootstrap(): Promise<{
   // ---- Feature: Investor settlement history (issue #782) ----
   const settlementHistoryService = createInvestorSettlementHistoryService(dataSource);
 
+  // All deployed Soroban contracts whose events feed the indexer. The
+  // read-model projections (creator key, ACL, curve migration, atomic swap,
+  // royalty, dividend) dispatch by event topic rather than contract id, so
+  // their events are only ever seen if the contract that emits them is
+  // actually polled here.
+  const sorobanEventContractIds = Array.from(
+    new Set(
+      [
+        config.sorobanEscrow.contractId,
+        sorobanConfig.escrowContractId,
+        sorobanConfig.paymentDistributorContractId,
+        sorobanConfig.subscriptionContractId,
+        sorobanConfig.tokenContractId,
+      ].filter((id): id is string => Boolean(id))
+    )
+  );
+
+  const eventIndexer =
+    config.sorobanIndexer.enabled &&
+    sorobanEventContractIds.length > 0 &&
+    config.sorobanEscrow.rpcUrl
+      ? new EventIndexerService({
+          contractIds: sorobanEventContractIds,
+          network: config.stellar.network,
+          rpcUrl: config.sorobanEscrow.rpcUrl,
+          dataSource,
+          logger,
+          lagAlertThresholdLedgers: config.sorobanIndexer.lagAlertThresholdLedgers,
+          eventBus: projections.eventBus,
+          settlementService,
+        })
+      : undefined;
+
   const app = createApp({
     authService,
     notificationService,
@@ -451,6 +484,7 @@ export async function bootstrap(): Promise<{
     documentExportService,
     config,
     maintenanceMode,
+    eventIndexer,
     logger,
     metricsEnabled: config.observability.metricsEnabled,
   });
@@ -501,39 +535,6 @@ export async function bootstrap(): Promise<{
 
   // ---- Start settlement worker cron (hourly) ----
   settlementWorker.start("0 * * * *");
-
-  // All deployed Soroban contracts whose events feed the indexer. The
-  // read-model projections (creator key, ACL, curve migration, atomic swap,
-  // royalty, dividend) dispatch by event topic rather than contract id, so
-  // their events are only ever seen if the contract that emits them is
-  // actually polled here.
-  const sorobanEventContractIds = Array.from(
-    new Set(
-      [
-        config.sorobanEscrow.contractId,
-        sorobanConfig.escrowContractId,
-        sorobanConfig.paymentDistributorContractId,
-        sorobanConfig.subscriptionContractId,
-        sorobanConfig.tokenContractId,
-      ].filter((id): id is string => Boolean(id))
-    )
-  );
-
-  const eventIndexer =
-    config.sorobanIndexer.enabled &&
-    sorobanEventContractIds.length > 0 &&
-    config.sorobanEscrow.rpcUrl
-      ? new EventIndexerService({
-          contractIds: sorobanEventContractIds,
-          network: config.stellar.network,
-          rpcUrl: config.sorobanEscrow.rpcUrl,
-          dataSource,
-          logger,
-          lagAlertThresholdLedgers: config.sorobanIndexer.lagAlertThresholdLedgers,
-          eventBus: projections.eventBus,
-          settlementService,
-        })
-      : undefined;
 
   if (eventIndexer) {
     eventIndexer.start(config.sorobanIndexer.intervalMs);

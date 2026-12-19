@@ -36,6 +36,7 @@ import {
   type SuspensionLookup,
 } from "./middleware/suspended-wallet.middleware";
 import type { AdminUserService } from "./services/admin-user.service";
+import type { EventIndexerService } from "./services/stellar/event-indexer.service";
 import { createInvestorRouter } from "./routes/investor.routes";
 import type { InvestorSettlementHistoryService } from "./services/investor-settlement-history.service";
 import { createPortfolioRouter } from "./routes/portfolio.routes";
@@ -245,6 +246,8 @@ export interface AppDependencies {
   kycService?: KycService;
   invoiceSearchService?: InvoiceSearchService;
   adminUserService?: AdminUserService;
+  /** Optional: enables /api/v1/admin/indexer pause/resume controls (issue #1013). */
+  eventIndexer?: EventIndexerService;
   /** Defaults to reading users.is_suspended from the app data source. */
   suspensionLookup?: SuspensionLookup;
   ratingsLeaderboardService?: RatingsLeaderboardService;
@@ -330,6 +333,7 @@ export function createApp({
   kycService,
   invoiceSearchService,
   adminUserService,
+  eventIndexer,
   suspensionLookup,
   ratingsLeaderboardService,
   dividendCycleService,
@@ -842,6 +846,7 @@ export function createApp({
         waitlistService,
         notificationDispatcher,
         maintenanceMode,
+        eventIndexer,
         logger: appLogger,
       })
     );
