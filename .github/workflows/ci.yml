@@ -57,6 +57,8 @@ jobs:
       - name: Build project
         run: npm run build
         timeout-minutes: 5
+      - name: Verify production build layout
+        run: test -f dist/index.js && test ! -d dist/tests
 
   test:
     name: Test
