@@ -1,3 +1,5 @@
+import fs from "fs";
+import path from "path";
 import { DataSource } from "typeorm";
 import {
   BenchmarkService,
@@ -257,6 +259,131 @@ describe("BenchmarkService", () => {
         defaultRate: "0.00",
       }),
     ).rejects.toBeInstanceOf(ServiceError);
+  });
+});
+
+describe("BenchmarkService valuation metadata (issue #1022)", () => {
+  const cut = "2026-11-30T23:59:59.000Z";
+
+  async function ingestV1(service: BenchmarkService, eventId = "evt-1022") {
+    await service.ingestBenchmarkUpdated({
+      sector: "logistics",
+      avgYield: "6.50",
+      avgDaysToSettle: "45.00",
+      defaultRate: "2.10",
+      formulaVersion: "1",
+      datasetCutoff: cut,
+      inputCount: 40,
+      eventId,
+    });
+  }
+
+  it("exposes a stable as-of timestamp, source and methodology version on uncached reads", async () => {
+    const service = new BenchmarkService(createFakeDataSource());
+    await ingestV1(service);
+
+    const result = await service.getSectorBenchmark("logistics");
+
+    expect(result).toMatchObject({
+      avgYield: "6.50",
+      avgDaysToSettle: "45.00",
+      defaultRate: "2.10",
+      sampleCount: 40,
+      asOf: cut,
+      methodologyVersion: "1",
+      source: {
+        dataset: "invoice_settlements",
+        reference: result.methodology.snapshotId,
+        datasetCutoff: cut,
+        eventId: "evt-1022",
+      },
+    });
+    expect(Number.isNaN(Date.parse(result.calculatedAt))).toBe(false);
+    expect(result.asOf).not.toBe(result.calculatedAt);
+  });
+
+  it("returns the same valuation metadata for cached reads", async () => {
+    const service = new BenchmarkService(createFakeDataSource());
+    await ingestV1(service);
+
+    const first = await service.getSectorBenchmark("logistics");
+    const second = await service.getSectorBenchmark("logistics");
+
+    expect(second).toEqual(first);
+    expect(second.asOf).toBe(first.asOf);
+    expect(second.calculatedAt).toBe(first.calculatedAt);
+    expect(second.source).toEqual(first.source);
+  });
+
+  it("falls back to calculation time for legacy rows without a dataset cutoff", async () => {
+    const service = new BenchmarkService(createFakeDataSource());
+    await service.ingestBenchmarkUpdated({
+      sector: "retail",
+      avgYield: "5.00",
+      avgDaysToSettle: "30.00",
+      defaultRate: "1.00",
+      eventId: "evt-legacy-1022",
+    });
+
+    const result = await service.getSectorBenchmark("retail");
+
+    expect(result.methodologyVersion).toBe("0");
+    expect(result.source).toMatchObject({
+      dataset: "invoice_settlements",
+      reference: result.methodology.snapshotId,
+      datasetCutoff: null,
+      eventId: "evt-legacy-1022",
+    });
+    expect(result.asOf).toBe(result.calculatedAt);
+  });
+
+  it("includes valuation metadata on snapshot history entries", async () => {
+    const service = new BenchmarkService(createFakeDataSource());
+    await ingestV1(service, "evt-snapshot-1022");
+
+    const { entries } = await service.listSnapshots("logistics");
+
+    expect(entries[0]).toMatchObject({
+      asOf: cut,
+      methodologyVersion: "1",
+      source: {
+        dataset: "invoice_settlements",
+        reference: entries[0]!.id,
+        datasetCutoff: cut,
+        eventId: "evt-snapshot-1022",
+      },
+    });
+    expect(entries[0]!.calculatedAt).toBe(entries[0]!.createdAt);
+  });
+
+  it("documents the metadata in OpenAPI while keeping existing numeric fields", () => {
+    const spec = JSON.parse(
+      fs.readFileSync(path.join(__dirname, "..", "docs", "openapi.json"), "utf8")
+    );
+    const schemas = spec.components.schemas;
+
+    for (const schemaName of ["SectorBenchmark", "BenchmarkSnapshot"]) {
+      const schema = schemas[schemaName];
+      expect(schema.properties).toMatchObject({
+        asOf: { type: "string", format: "date-time" },
+        calculatedAt: { type: "string", format: "date-time" },
+        methodologyVersion: { type: "string" },
+        source: { $ref: "#/components/schemas/BenchmarkSource" },
+      });
+      expect(schema.required).toEqual(
+        expect.arrayContaining(["asOf", "calculatedAt", "methodologyVersion", "source"])
+      );
+    }
+    expect(schemas.SectorBenchmark.properties).toMatchObject({
+      avgYield: { type: "string" },
+      avgDaysToSettle: { type: "string" },
+      defaultRate: { type: "string" },
+      sampleCount: { type: "integer" },
+    });
+    expect(schemas.BenchmarkSource.properties).toHaveProperty("dataset");
+    expect(schemas.BenchmarkSource.properties).toHaveProperty("reference");
+    expect(schemas.BenchmarkSource.properties).toHaveProperty("datasetCutoff");
+    expect(schemas.BenchmarkSource.properties).toHaveProperty("eventId");
   });
 });
 

@@ -42,6 +42,22 @@ Invoice comparisons (`GET /api/v1/invoices/:id/benchmark`) report
 `comparability.realizedSettlementDays: false` when the benchmark's formula did
 not measure realized settlement days.
 
+## Valuation metadata (issue #1022)
+
+Every benchmark response (current sector values, invoice comparisons and snapshots) carries the same valuation metadata alongside the existing numeric fields:
+
+| Field | Meaning |
+| --- | --- |
+| `asOf` | Stable as-of timestamp of the source data. Equal to `datasetCutoff` when recorded; for legacy values without a cutoff it falls back to `calculatedAt`. |
+| `calculatedAt` | Timestamp of the immutable snapshot that calculated the value. |
+| `methodologyVersion` | Registered formula version that produced the value (same as `methodology.formulaVersion`). |
+| `source.dataset` | Logical source dataset (`invoice_settlements`). |
+| `source.reference` | Snapshot id that produced the value, when one exists. |
+| `source.datasetCutoff` | Latest source data timestamp considered, when recorded. |
+| `source.eventId` | `BenchmarkUpdated` event that published the value, when recorded. |
+
+`asOf` never claims freshness beyond the data: when a dataset cutoff is recorded it is used as the as-of timestamp, not the cache or response time. Cached current-benchmark and invoice-comparison responses store the view computed from the underlying snapshot, so repeated reads return the same `asOf`, `calculatedAt`, `methodologyVersion` and `source` until a new event invalidates the cache.
+
 ## Changing a formula
 
 1. Never change what an existing version means. Add the next version to
