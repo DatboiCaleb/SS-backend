@@ -1,4 +1,4 @@
-import { DataSource, OptimisticLockVersionMismatchError } from "typeorm";
+import { DataSource } from "typeorm";
 import { InvoiceDraft } from "../models/InvoiceDraft.model";
 import { ServiceError } from "../utils/service-error";
 import { logger } from "../observability/logger";
@@ -129,46 +129,48 @@ export class InvoiceDraftService {
         );
       }
 
-      // Update existing draft atomically
-      existingDraft.draftData = JSON.stringify(cleanedDraftData) as unknown as Record<
-        string,
-        unknown
-      >;
-      existingDraft.lastSavedAt = new Date();
-      existingDraft.expiresAt = expiresAt;
-
-      try {
-        const saved = await repository.save(existingDraft);
-
-        logger.info("invoice_draft.updated", {
-          draftId: id,
-          sellerId,
-          sellerWallet,
-          revision: saved.revision,
-        });
-
-        return saved;
-      } catch (err: unknown) {
-        const errorObj = err as { name?: string; code?: string; message?: string } | undefined;
-        if (
-          err instanceof OptimisticLockVersionMismatchError ||
-          errorObj?.name === "OptimisticLockVersionMismatchError"
-        ) {
-          const current = await repository.findOne({ where: { id } });
-          throw new ServiceError(
-            "REVISION_CONFLICT",
-            `Draft revision conflict: expected revision ${parsedExpectedRevision}, but current revision is ${current?.revision}`,
-            409,
-            {
-              currentRevision: current?.revision,
-              revision: current?.revision,
-              lastSavedAt: current?.lastSavedAt,
-              draftData: current?.draftData,
-            }
-          );
+      // Update existing draft atomically using an optimistic version check.
+      // A plain save() does not reliably throw on SQLite, so use an explicit
+      // conditional update and treat zero affected rows as a conflict.
+      const now = new Date();
+      const updateResult = await repository.update(
+        { id, revision: parsedExpectedRevision },
+        {
+          draftData: JSON.stringify(cleanedDraftData) as never,
+          lastSavedAt: now,
+          expiresAt,
+          revision: () => "revision + 1",
         }
-        throw err;
+      );
+
+      if (!updateResult.affected) {
+        const current = await repository.findOne({ where: { id } });
+        throw new ServiceError(
+          "REVISION_CONFLICT",
+          `Draft revision conflict: expected revision ${parsedExpectedRevision}, but current revision is ${current?.revision}`,
+          409,
+          {
+            currentRevision: current?.revision,
+            revision: current?.revision,
+            lastSavedAt: current?.lastSavedAt,
+            draftData: current?.draftData,
+          }
+        );
       }
+
+      const saved = await repository.findOne({ where: { id } });
+      if (!saved) {
+        throw new ServiceError("NOT_FOUND", "Draft not found after update", 404);
+      }
+
+      logger.info("invoice_draft.updated", {
+        draftId: id,
+        sellerId,
+        sellerWallet,
+        revision: saved.revision,
+      });
+
+      return saved;
     } else {
       // Create new draft with revision 1
       const draft = repository.create({

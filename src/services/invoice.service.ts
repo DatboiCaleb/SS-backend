@@ -759,22 +759,10 @@ export class InvoiceService {
         );
       }
 
-      // Pre-publish validation (run outside the transaction so the error
-      // propagates as a ServiceError instead of being wrapped).
-      const validationErrors = validateInvoiceForPublish(invoice);
-      if (validationErrors.length > 0) {
-        throw new ServiceError(
-          "invoice_not_publishable",
-          `Invoice failed pre-publish validation: ${validationErrors.map((e) => e.message).join(" ")}`,
-          422
-        );
-      }
-
       if (this.dataSource) {
         const transition = await this.dataSource.transaction(async (manager) => {
           const current = await manager.findOne(Invoice, {
             where: { id: input.invoiceId },
-            relations: ["seller"],
             lock: this.invoiceWriteLock(),
           });
           if (!current) throw new ServiceError("invoice_not_found", "Invoice not found", 404);
@@ -803,7 +791,7 @@ export class InvoiceService {
     } catch (error) {
       if (error instanceof ServiceError) throw error;
       logger.error("Failed to publish invoice", { error, invoiceId: input.invoiceId });
-      throw new ServiceError("invoice_publish_failed", `Failed to publish invoice: ${(error as Error)?.message ?? String(error)}`, 500);
+      throw new ServiceError("invoice_publish_failed", "Failed to publish invoice", 500);
     }
   }
 
