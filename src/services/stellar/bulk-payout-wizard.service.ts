@@ -102,8 +102,7 @@ export class BulkPayoutWizard {
         existing.totalAmount += payout.amountStroops;
         const recipient = recipients.find((r) => r.address === payout.address);
         if (recipient) {
-          recipient.amountStroops =
-            BigInt(recipient.amountStroops) + payout.amountStroops;
+          recipient.amountStroops = BigInt(recipient.amountStroops) + payout.amountStroops;
         }
       } else {
         addressMap.set(payout.address, { count: 1, totalAmount: payout.amountStroops });

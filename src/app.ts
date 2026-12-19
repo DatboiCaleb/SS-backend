@@ -593,7 +593,7 @@ export function createApp({
           utilisation: poolSnapshot.utilisation,
           max: poolSnapshot.max,
           acquireFailures: poolSnapshot.acquireFailures,
-        },
+        }
       );
       res.setHeader("Content-Type", getMetricsContentType());
       res.send(metricsRegistry.renderPrometheusMetrics());

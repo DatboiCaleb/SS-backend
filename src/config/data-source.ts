@@ -37,11 +37,13 @@ const migrationDatabaseUrl = process.env.MIGRATION_DATABASE_URL;
 
 if (!migrationDatabaseUrl) {
   logger.warn(
-    "MIGRATION_DATABASE_URL is not set; migrations will run with the same credentials as the API runtime (DATABASE_URL). Set MIGRATION_DATABASE_URL to a separately-privileged role for production deployments.",
+    "MIGRATION_DATABASE_URL is not set; migrations will run with the same credentials as the API runtime (DATABASE_URL). Set MIGRATION_DATABASE_URL to a separately-privileged role for production deployments."
   );
 }
 
-const cliDataSource = migrationDatabaseUrl ? createMigrationDataSource(migrationDatabaseUrl) : runtimeDataSource;
+const cliDataSource = migrationDatabaseUrl
+  ? createMigrationDataSource(migrationDatabaseUrl)
+  : runtimeDataSource;
 
 // `initializeDataSource` / `closeDataSource` / `isDataSourceReady` below are
 // for the long-running API process specifically: they must always bind to

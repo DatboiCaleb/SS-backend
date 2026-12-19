@@ -160,7 +160,8 @@ export class EventIndexerService {
     this.eventBus = dependencies.eventBus;
     this.settlementService = dependencies.settlementService;
     this.workerHealth = dependencies.workerHealth;
-    this.workerHealthName = dependencies.workerHealthName ?? `soroban-event-indexer:${this.checkpointId}`;
+    this.workerHealthName =
+      dependencies.workerHealthName ?? `soroban-event-indexer:${this.checkpointId}`;
     this.workerHealth?.register(this.workerHealthName, EVENT_INDEXER_STALE_AFTER_SECONDS);
 
     if (dependencies.server) {
@@ -850,14 +851,7 @@ export class EventIndexerService {
             : {};
         const memoType = data.memo_type ?? data.memoType;
         const memoValue = data.memo ?? data.memoValue ?? data.memo_value;
-        if (
-          !isInvestmentFundingMemo(
-            memoType,
-            memoValue,
-            investment.invoiceId,
-            investment.id
-          )
-        ) {
+        if (!isInvestmentFundingMemo(memoType, memoValue, investment.invoiceId, investment.id)) {
           return false;
         }
         investment.status = InvestmentStatus.CONFIRMED;
@@ -1129,7 +1123,7 @@ export class EventIndexerService {
   private async setPauseState(
     actorId: string,
     reason: string | null,
-    action: "paused" | "resumed",
+    action: "paused" | "resumed"
   ): Promise<void> {
     const repository = this.checkpointRepository;
     if (!repository || !this.dataSource) {
@@ -1155,7 +1149,8 @@ export class EventIndexerService {
       const current = await manager.findOne(SorobanIndexerCheckpoint, {
         where: { checkpointKey },
       });
-      const alreadyInState = action === "paused" ? current?.pausedAt != null : current?.pausedAt == null;
+      const alreadyInState =
+        action === "paused" ? current?.pausedAt != null : current?.pausedAt == null;
       if (alreadyInState) return;
 
       await manager.update(
@@ -1163,7 +1158,7 @@ export class EventIndexerService {
         { checkpointKey },
         action === "paused"
           ? { pausedAt: new Date(), pausedBy: actorId, pauseReason: reason }
-          : { pausedAt: null, pausedBy: null, pauseReason: null },
+          : { pausedAt: null, pausedBy: null, pauseReason: null }
       );
       await manager.save(
         IndexerControlAuditLog,
@@ -1172,7 +1167,7 @@ export class EventIndexerService {
           actorId,
           action,
           reason,
-        }),
+        })
       );
     });
 
