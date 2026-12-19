@@ -346,6 +346,54 @@ export class InvoiceCacheService {
     this.memoryFallback.clear();
   }
 
+  /**
+   * Delete cache entries matching a Redis glob pattern without using KEYS.
+   * Uses incremental SCAN and bounded DEL batches.
+   */
+  async delPattern(pattern: string): Promise<number> {
+    if (!this.enabled) return 0;
+    let deleted = 0;
+    // Memory fallback: remove matching entries.
+    const regex = globToRegExp(pattern);
+    for (const key of Array.from(this.memoryFallback.keys())) {
+      if (regex.test(key)) {
+        this.memoryFallback.delete(key);
+        deleted++;
+      }
+    }
+
+    if (!this.redis) return deleted;
+
+    const batchSize = 100;
+    let cursor = "0";
+    try {
+      do {
+        const result = await this.redis.scan(cursor, "MATCH", pattern, "COUNT", batchSize);
+        const nextCursor = Array.isArray(result) ? String(result[0]) : "0";
+        const keys = Array.isArray(result) ? (result[1] as string[]) : [];
+        if (keys.length > 0) {
+          // Bound deletion command size.
+          for (let i = 0; i < keys.length; i += batchSize) {
+            const chunk = keys.slice(i, i + batchSize);
+            const removed = await this.redis.del(...chunk);
+            deleted += typeof removed === "number" ? removed : chunk.length;
+          }
+        }
+        cursor = nextCursor;
+      } while (cursor !== "0");
+    } catch (err) {
+      recordReliabilityMetric("invoice_cache_invalidation_failures");
+      logger.warn("InvoiceCache: delPattern scan failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return deleted;
+  }
+
+  async deletePattern(pattern: string): Promise<number> {
+    return this.delPattern(pattern);
+  }
+
   getOrLoadInvoicesList(
     sellerId: string,
     page: number,
@@ -602,4 +650,33 @@ export class InvoiceCacheService {
 
 export function createInvoiceCacheService(options: InvoiceCacheOptions = {}): InvoiceCacheService {
   return new InvoiceCacheService(options);
+}
+
+function globToRegExp(pattern: string): RegExp {
+  let source = "^";
+  let i = 0;
+  while (i < pattern.length) {
+    const char = pattern[i];
+    if (char === "*") {
+      source += ".*";
+      i++;
+    } else if (char === "?") {
+      source += ".";
+      i++;
+    } else if (char === "[") {
+      const end = pattern.indexOf("]", i + 1);
+      if (end === -1) {
+        source += "\\[";
+        i++;
+      } else {
+        source += pattern.slice(i, end + 1);
+        i = end + 1;
+      }
+    } else {
+      source += char.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+      i++;
+    }
+  }
+  source += "$";
+  return new RegExp(source);
 }
