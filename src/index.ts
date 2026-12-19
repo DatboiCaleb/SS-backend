@@ -61,6 +61,7 @@ import { createWatchlistService } from "./services/watchlist.service";
 import { createInvestorInsightsService } from "./services/investor-insights.service";
 import { createSettlementWorker } from "./workers/settlement.worker";
 import { scheduleAnalyticsSnapshotJob } from "./workers/analytics-snapshot.worker";
+import { MaintenanceModeService } from "./services/maintenance-mode.service";
 import {
   scheduleSubscriptionExpiryJob,
   buildSubscriptionExpiryNotifier,
@@ -90,6 +91,7 @@ export async function bootstrap(): Promise<{
 }> {
   const config = getConfig();
   const maintenanceMode = new MaintenanceModeService(config.maintenance);
+  const isMaintenanceMode = () => maintenanceMode.isEnabled();
 
   await ensureDatabaseReady(dataSource);
 
@@ -224,12 +226,24 @@ export async function bootstrap(): Promise<{
       : undefined;
 
   const marketplaceService = createMarketplaceService(dataSource);
-  const kycService = new KycService(
-    dataSource,
-    config.kyc.webhookSecret ?? "",
-    logger,
-    notificationService
-  );
+  const kycWebhookKeys: KycWebhookKeyRing = {
+    current: {
+      id: config.kyc.webhookKeyId,
+      secret: config.kyc.webhookSecret ?? "",
+    },
+    ...(config.kyc.webhookPreviousSecret &&
+    config.kyc.webhookPreviousKeyId &&
+    config.kyc.webhookPreviousSecretExpiresAt
+      ? {
+          previous: {
+            id: config.kyc.webhookPreviousKeyId,
+            secret: config.kyc.webhookPreviousSecret,
+            expiresAt: config.kyc.webhookPreviousSecretExpiresAt,
+          },
+        }
+      : {}),
+  };
+  const kycService = new KycService(dataSource, kycWebhookKeys, logger, notificationService);
 
   // Keep process.env.TERMS_VERSION aligned with resolved config for services
   // that read the env directly (acknowledgement gate in InvestmentService).
@@ -297,7 +311,7 @@ export async function bootstrap(): Promise<{
   const investorInsightsService = createInvestorInsightsService(dataSource);
 
   // ---- Feature: Settlement Worker ----
-  const settlementWorker = createSettlementWorker(dataSource, settlementService);
+  const settlementWorker = createSettlementWorker(dataSource, settlementService, isMaintenanceMode);
   const pendingStellarConfirmationWorker = invoiceEscrowContract
     ? new PendingStellarConfirmationWorker(
         dataSource,
@@ -423,7 +437,7 @@ export async function bootstrap(): Promise<{
   maturityWorker.start();
 
   // ---- Start daily analytics snapshot cron (midnight UTC) ----
-  const snapshotScheduler = scheduleAnalyticsSnapshotJob(dataSource, isMaintenanceMode);
+  const snapshotScheduler = scheduleAnalyticsSnapshotJob(dataSource, { isMaintenanceMode });
 
   // ---- Start daily subscription expiry notification check (midnight UTC) ----
   const subscriptionExpiryNotifier = buildSubscriptionExpiryNotifier(

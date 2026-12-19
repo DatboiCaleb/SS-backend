@@ -61,7 +61,14 @@ describe("VerifyPaymentService", () => {
   };
 
   const createJsonResponse = (data: unknown, status = 200): Response => {
-    const body = data as {
+    const defaultMemo = createInvestmentFundingMemo("invoice-001", TEST_INVESTMENT_ID);
+    const body = (
+      typeof data === "object" &&
+      data !== null &&
+      typeof (data as { successful?: unknown }).successful === "boolean"
+        ? { memo_type: defaultMemo.type, memo: defaultMemo.value, ...data }
+        : data
+    ) as {
       _embedded?: { records?: Array<Record<string, unknown>> };
     };
     if (body?._embedded?.records) {

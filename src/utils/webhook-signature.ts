@@ -106,6 +106,26 @@ export interface VerifyWebhookHeadersOptions {
   now?: () => number;
 }
 
+export interface WebhookVerificationKey {
+  id: string;
+  secret: string;
+}
+
+export interface PreviousWebhookVerificationKey extends WebhookVerificationKey {
+  expiresAt: Date | number | string;
+}
+
+export interface VerifyWebhookKeyRingOptions
+  extends Omit<VerifyWebhookHeadersOptions, "secret"> {
+  currentKey: WebhookVerificationKey;
+  previousKey?: PreviousWebhookVerificationKey;
+}
+
+export interface VerifiedWebhookSignature {
+  timestamp: string;
+  keyId: string;
+}
+
 const ISO_8601_REGEX =
   /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
 const RFC_2822_REGEX =
@@ -394,27 +414,38 @@ export function verifyWebhookSignatureHeadersWithKeyRing(
     );
   }
 
-  const rawTimestampStr = String(timestamp).trim();
-  const expected = computeWebhookSignatureForTimestamp(payload, rawTimestampStr, secret);
+  const previousExpiresAt = previousKey ? parseExpiry(previousKey.expiresAt) : null;
+  if (previousKey && (previousExpiresAt === null || !previousKey.secret || !previousKey.id)) {
+    throw new Error("Previous webhook key requires an ID, secret, and valid expiration.");
+  }
+  const previousKeyActive =
+    !!previousKey && previousExpiresAt !== null && currentNow < previousExpiresAt;
 
-  if (expected.length !== normalizedSig.length) {
-    throw new WebhookSignatureError(
-      "MALFORMED_SIGNATURE",
-      "'x-webhook-signature' has an invalid length."
+  const rawTimestampStr = String(timestamp).trim();
+  const supplied = Buffer.from(normalizedSig, "hex");
+  const currentExpected = Buffer.from(
+    computeWebhookSignatureForTimestamp(payload, rawTimestampStr, currentKey.secret),
+    "hex"
+  );
+  const currentMatches = crypto.timingSafeEqual(currentExpected, supplied);
+
+  let previousMatches = false;
+  if (previousKeyActive && previousKey) {
+    const previousExpected = Buffer.from(
+      computeWebhookSignatureForTimestamp(payload, rawTimestampStr, previousKey.secret),
+      "hex"
     );
     previousMatches = crypto.timingSafeEqual(previousExpected, supplied);
   }
 
-  const matches = crypto.timingSafeEqual(
-    Buffer.from(expected.toLowerCase()),
-    Buffer.from(normalizedSig.toLowerCase())
-  );
-
-  if (!matches) {
+  if (!currentMatches && !previousMatches) {
     throw new WebhookSignatureError("INVALID_SIGNATURE", "Webhook signature verification failed.");
   }
 
-  return rawTimestampStr;
+  return {
+    timestamp: rawTimestampStr,
+    keyId: currentMatches ? currentKey.id : (previousKey?.id ?? currentKey.id),
+  };
 }
 
 function parseExpiry(expiresAt: Date | number | string): number | null {

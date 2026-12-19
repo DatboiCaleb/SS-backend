@@ -11,6 +11,8 @@ import { applyRateLimiters } from "./middleware/rate-limit.middleware";
 import { createRequestObservabilityMiddleware } from "./middleware/request-observability.middleware";
 import { sanitizeInputMiddleware } from "./middleware/sanitize-input.middleware";
 import { createMaintenanceModeMiddleware } from "./middleware/maintenance-mode.middleware";
+import { MaintenanceModeService } from "./services/maintenance-mode.service";
+import { createDownloadsRouter } from "./routes/downloads.routes";
 
 import { logger, type AppLogger } from "./observability/logger";
 import { getMetricsContentType, MetricsRegistry } from "./observability/metrics";
@@ -294,6 +296,7 @@ export interface AppDependencies {
   metricsRegistry?: MetricsRegistry;
   readinessChecks?: ReadinessChecks;
   config?: import("./config/env").AppConfig;
+  maintenanceMode?: MaintenanceModeService;
   /** Optional: enables waitlist management endpoints (issue #599) */
   waitlistService?: WaitlistService;
 
@@ -374,6 +377,8 @@ export function createApp({
   http,
 }: AppDependencies) {
   const app = express();
+  const maintenanceMode =
+    configuredMaintenanceMode ?? new MaintenanceModeService(config?.maintenance);
   setSettlementMetricsRegistry(metricsRegistry);
   setReliabilityMetricsRegistry(metricsRegistry);
 
@@ -527,12 +532,24 @@ export function createApp({
       }),
     ]);
     const dependencies = { database, redis, migrations, stellarConfig };
-    const ready = Object.values(dependencies).every((dependency) => dependency.status === "ok");
+    const maintenanceEnabled = maintenanceMode.isEnabled();
+    const ready =
+      !maintenanceEnabled &&
+      Object.values(dependencies).every((dependency) => dependency.status === "ok");
 
     res.status(ready ? 200 : 503).json({
       success: ready,
       data: {
-        status: ready ? "ready" : "not_ready",
+        status: maintenanceEnabled ? "maintenance" : ready ? "ready" : "not_ready",
+        ...(maintenanceEnabled
+          ? {
+              mode: "maintenance",
+              maintenanceMode: {
+                enabled: true,
+                message: maintenanceMode.getStatus().message,
+              },
+            }
+          : {}),
         dependencies,
       },
     });
@@ -816,6 +833,8 @@ export function createApp({
         feeScheduleService,
         waitlistService,
         notificationDispatcher,
+        maintenanceMode,
+        logger: appLogger,
       })
     );
   }

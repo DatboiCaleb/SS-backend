@@ -38,6 +38,8 @@ import { logger } from "@/observability/logger";
 import type { AuthenticatedRequest } from "@/types/auth";
 import { listInvoices } from "./list-invoices";
 import { reviewInvoice } from "./review-invoice";
+import { createMaintenanceRouter } from "./maintenance.routes";
+import type { MaintenanceModeService } from "@/services/maintenance-mode.service";
 import type { WaitlistService } from "@/services/waitlist.service";
 import type { NotificationDispatcher } from "@/lib/notification-dispatcher";
 
@@ -63,6 +65,8 @@ export interface AdminRouterDependencies {
   waitlistService?: WaitlistService;
   notificationService?: import("@/services/notification.service").NotificationService;
   notificationDispatcher?: NotificationDispatcher;
+  maintenanceMode?: MaintenanceModeService;
+  logger?: typeof logger;
 }
 
 interface ExtensionReviewBody {
@@ -121,6 +125,8 @@ export function createAdminRouter({
   waitlistService: _waitlistService,
   notificationService: _notificationService,
   notificationDispatcher,
+  maintenanceMode,
+  logger: appLogger = logger,
 }: AdminRouterDependencies): Router {
   const router = Router();
 
