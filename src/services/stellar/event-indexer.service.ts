@@ -8,6 +8,7 @@ import { Invoice } from "../../models/Invoice.model";
 import { SorobanEventLog } from "../../models/SorobanEventLog.model";
 import { SorobanIndexerCheckpoint } from "../../models/SorobanIndexerCheckpoint.model";
 import { IndexerControlAuditLog } from "../../models/IndexerControlAuditLog.model";
+import type { WorkerHealthRegistry } from "../../observability/worker-health";
 import { InvestmentStatus, InvoiceStatus } from "../../types/enums";
 import type { DecodedSorobanEvent } from "../../types/soroban.types";
 import type { ContractEventBus } from "../contract-event-bus.service";
@@ -59,7 +60,14 @@ export interface EventIndexerServiceDependencies {
   lagAlertThresholdLedgers?: number;
   eventBus?: ContractEventBus;
   settlementService?: SettlementService;
+  /** Optional: reports each poll cycle's outcome for admin health diagnostics (#1010). */
+  workerHealth?: WorkerHealthRegistry;
+  /** Name under which this indexer's poll cycles report to `workerHealth`. */
+  workerHealthName?: string;
 }
+
+/** A poll cycle running longer than this without a success is stale (#1010). */
+export const EVENT_INDEXER_STALE_AFTER_SECONDS = 600;
 
 export interface PollEventsOptions {
   startLedger?: number;
@@ -85,6 +93,8 @@ export class EventIndexerService {
   private readonly leaseOwner = randomUUID();
   private readonly lagAlertThresholdLedgers: number;
   private readonly eventBus?: ContractEventBus;
+  private readonly workerHealth?: WorkerHealthRegistry;
+  private readonly workerHealthName: string;
 
   private intervalHandle: NodeJS.Timeout | null = null;
   private lastIndexedLedger = 0;
@@ -149,6 +159,9 @@ export class EventIndexerService {
     this.lagAlertThresholdLedgers = dependencies.lagAlertThresholdLedgers ?? 100;
     this.eventBus = dependencies.eventBus;
     this.settlementService = dependencies.settlementService;
+    this.workerHealth = dependencies.workerHealth;
+    this.workerHealthName = dependencies.workerHealthName ?? `soroban-event-indexer:${this.checkpointId}`;
+    this.workerHealth?.register(this.workerHealthName, EVENT_INDEXER_STALE_AFTER_SECONDS);
 
     if (dependencies.server) {
       this.rpcServer = dependencies.server;
@@ -1146,15 +1159,19 @@ export class EventIndexerService {
     this.intervalHandle = setInterval(async () => {
       if (this.polling) return;
       this.polling = true;
+      this.workerHealth?.recordRunning(this.workerHealthName);
       try {
         if (await this.isPaused()) {
+          this.workerHealth?.recordSuccess(this.workerHealthName);
           return;
         }
         const events = await this.pollContractEvents();
         if (events.length > 0) {
           await this.ingestEvents(events);
         }
+        this.workerHealth?.recordSuccess(this.workerHealthName);
       } catch (err) {
+        this.workerHealth?.recordError(this.workerHealthName, err);
         this.logger.error("Error in Soroban event indexer poll cycle", { err });
       } finally {
         this.polling = false;

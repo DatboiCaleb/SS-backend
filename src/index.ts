@@ -14,6 +14,7 @@ import { ensureDatabaseReady } from "./config/migration-startup";
 import { getConfig } from "./config/env";
 import { logger } from "./observability/logger";
 import { MetricsRegistry } from "./observability/metrics";
+import { WorkerHealthRegistry } from "./observability/worker-health";
 
 import { createAuthService } from "./services/auth.service";
 import {
@@ -108,6 +109,7 @@ export async function bootstrap(): Promise<{
   await ensureDatabaseReady(dataSource);
 
   const metricsRegistry = new MetricsRegistry();
+  const workerHealthRegistry = new WorkerHealthRegistry();
 
   const authService = createAuthService(dataSource, config, logger, metricsRegistry);
   const notificationService = createNotificationService(dataSource);
@@ -144,7 +146,7 @@ export async function bootstrap(): Promise<{
   const queueMetricsReporter = scheduleNotificationQueueMetricsJob(
     notificationJobStore,
     metricsRegistry,
-    { logger }
+    { logger, workerHealth: workerHealthRegistry }
   );
   // Resume jobs persisted by a previous process (including retries that were
   // scheduled before it stopped) without delaying HTTP startup.
@@ -438,6 +440,8 @@ export async function bootstrap(): Promise<{
           lagAlertThresholdLedgers: config.sorobanIndexer.lagAlertThresholdLedgers,
           eventBus: projections.eventBus,
           settlementService,
+          workerHealth: workerHealthRegistry,
+          workerHealthName: "soroban-event-indexer",
         })
       : undefined;
 
@@ -495,6 +499,7 @@ export async function bootstrap(): Promise<{
     eventIndexer,
     logger,
     metricsEnabled: config.observability.metricsEnabled,
+    workerHealthRegistry,
   });
 
   const server = app.listen(config.port, () => {
