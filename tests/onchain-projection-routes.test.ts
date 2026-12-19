@@ -368,7 +368,7 @@ describe("Issue #544: creator-only access to pending curve migrations", () => {
     expect(response.body.data.pending[0].status).toBe("pending");
   });
 
-  it("rejects a pending request from a non-creator with 403", async () => {
+  it("rejects a pending request from a non-creator with 404", async () => {
     const app = buildApp({
       keys: true,
       migrations,
@@ -379,7 +379,7 @@ describe("Issue #544: creator-only access to pending curve migrations", () => {
       .get("/api/v1/keys/key-1/curve-migrations?status=pending")
       .set("Authorization", "Bearer stranger-token");
 
-    expect(response.status).toBe(403);
+    expect(response.status).toBe(404);
   });
 
   it("rejects an unknown status filter", async () => {

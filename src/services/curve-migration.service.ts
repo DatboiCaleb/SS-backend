@@ -209,9 +209,15 @@ export class CurveMigrationService implements ContractEventHandler {
       const ownershipChanged =
         !key ||
         key.isActive === false ||
-        (existing.creatorId && key.creatorId !== undefined && key.creatorId !== existing.creatorId) ||
-        (existing.creatorWallet && key.creatorWallet !== undefined && key.creatorWallet !== existing.creatorWallet) ||
-        (existing.keyConfigVersion && key.configVersion !== undefined && key.configVersion !== existing.keyConfigVersion);
+        (existing.creatorId &&
+          key.creatorId !== undefined &&
+          key.creatorId !== existing.creatorId) ||
+        (existing.creatorWallet &&
+          key.creatorWallet !== undefined &&
+          key.creatorWallet !== existing.creatorWallet) ||
+        (existing.keyConfigVersion &&
+          key.configVersion !== undefined &&
+          key.configVersion !== existing.keyConfigVersion);
       if (ownershipChanged) return;
     }
 

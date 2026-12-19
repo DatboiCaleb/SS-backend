@@ -395,10 +395,7 @@ export class BenchmarkService {
       [rows, total] = await repo.findAndCount(options);
     } else if (typeof repo.find === "function") {
       rows = await repo.find(options);
-      total =
-        typeof repo.count === "function"
-          ? await repo.count({ where })
-          : rows.length;
+      total = typeof repo.count === "function" ? await repo.count({ where }) : rows.length;
     } else {
       rows = [];
       total = 0;

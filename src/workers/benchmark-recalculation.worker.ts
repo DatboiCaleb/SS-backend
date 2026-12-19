@@ -62,11 +62,14 @@ export function scheduleBenchmarkRecalculationJob(
   dataSource: DataSource,
   options?: RunBenchmarkRecalculationJobOptions
 ): { stop: () => void } {
-  const handle = setInterval(() => {
-    void runBenchmarkRecalculationJob(dataSource, options).catch((err) =>
-      logger.error("benchmark recalculation failed", { error: (err as Error).message })
-    );
-  }, 60 * 60 * 1000);
+  const handle = setInterval(
+    () => {
+      void runBenchmarkRecalculationJob(dataSource, options).catch((err) =>
+        logger.error("benchmark recalculation failed", { error: (err as Error).message })
+      );
+    },
+    60 * 60 * 1000
+  );
   if (typeof handle.unref === "function") handle.unref();
   return { stop: () => clearInterval(handle) };
 }

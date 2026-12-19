@@ -76,7 +76,9 @@ const createInvoiceSchema = z.object({
   customerName: z.string().trim().min(1).max(255),
   issuerName: z.string().trim().max(255).optional(),
   description: z.string().trim().max(5000).optional(),
-  amount: z.string().regex(/^\d+(\.\d{1,4})?$/, "amount must be a decimal number with max 4 decimal places"),
+  amount: z
+    .string()
+    .regex(/^\d+(\.\d{1,4})?$/, "amount must be a decimal number with max 4 decimal places"),
   discountRate: percentSchema("discountRate"),
   dueDate: z.coerce.date(),
   ipfsHash: z.string().trim().max(128).optional(),
@@ -106,12 +108,7 @@ const batchPublishSchema = z.object({
 const getInvoicesQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional(),
   limit: z.coerce.number().int().min(1).max(100).default(20),
-  status: z
-    .string()
-    .trim()
-    .toLowerCase()
-    .pipe(z.nativeEnum(InvoiceStatus))
-    .optional(),
+  status: z.string().trim().toLowerCase().pipe(z.nativeEnum(InvoiceStatus)).optional(),
   cursor: z.string().nullable().optional(),
 });
 
@@ -134,9 +131,18 @@ const investSchema = z.object({
       message: "walletAddress must be a valid Stellar public key",
     }),
   amount: z
-    .union([z.string().trim().regex(/^\d+(\.\d{1,4})?$/), z.number().positive()], {
-      message: "amount must be a positive decimal with at most 4 decimal places",
-    })
+    .union(
+      [
+        z
+          .string()
+          .trim()
+          .regex(/^\d+(\.\d{1,4})?$/),
+        z.number().positive(),
+      ],
+      {
+        message: "amount must be a positive decimal with at most 4 decimal places",
+      }
+    )
     .transform((value) => String(value)),
   ledgerSequence: z.coerce.number().int().min(1).optional(),
 });
