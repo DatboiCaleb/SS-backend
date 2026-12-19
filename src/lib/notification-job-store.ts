@@ -56,6 +56,8 @@ export interface ClaimDueOptions {
   limit: number;
   /** A processing claim older than this is considered abandoned. */
   leaseMs: number;
+  /** Optional shared ceiling on concurrent active processing leases across replicas. */
+  maxGlobalActive?: number;
 }
 
 export interface RecoverLeasesOptions {
@@ -174,8 +176,25 @@ export class InMemoryNotificationJobStore implements NotificationJobStore {
     now,
     limit,
     leaseMs,
+    maxGlobalActive,
   }: ClaimDueOptions): Promise<NotificationJob[]> {
     const leaseCutoff = now.getTime() - leaseMs;
+    let effectiveLimit = limit;
+    if (maxGlobalActive !== undefined) {
+      let liveProcessing = 0;
+      for (const job of this.jobs.values()) {
+        if (
+          job.status === "processing" &&
+          job.claimedAt !== null &&
+          job.claimedAt.getTime() > leaseCutoff
+        ) {
+          liveProcessing += 1;
+        }
+      }
+      effectiveLimit = Math.min(limit, Math.max(0, maxGlobalActive - liveProcessing));
+      if (effectiveLimit <= 0) return [];
+    }
+
     const due = [...this.jobs.values()]
       .filter(
         (job) =>
@@ -185,7 +204,7 @@ export class InMemoryNotificationJobStore implements NotificationJobStore {
             job.claimedAt.getTime() <= leaseCutoff)
       )
       .sort((a, b) => a.nextAttemptAt.getTime() - b.nextAttemptAt.getTime())
-      .slice(0, limit);
+      .slice(0, effectiveLimit);
 
     for (const job of due) {
       job.status = "processing";
