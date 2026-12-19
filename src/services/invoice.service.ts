@@ -803,7 +803,7 @@ export class InvoiceService {
     } catch (error) {
       if (error instanceof ServiceError) throw error;
       logger.error("Failed to publish invoice", { error, invoiceId: input.invoiceId });
-      throw new ServiceError("invoice_publish_failed", "Failed to publish invoice", 500);
+      throw new ServiceError("invoice_publish_failed", `Failed to publish invoice: ${(error as Error)?.message ?? String(error)}`, 500);
     }
   }
 
