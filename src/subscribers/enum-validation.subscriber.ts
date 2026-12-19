@@ -134,9 +134,7 @@ export class EnumValidationSubscriber implements EntitySubscriberInterface {
         continue;
       }
 
-      if (column.isNullable) {
-        column.setEntityValue(entity, null);
-      }
+      column.setEntityValue(entity, null);
 
       recordReliabilityMetric("enum_quarantined_values");
       logger.warn("enum.projection.quarantined", {

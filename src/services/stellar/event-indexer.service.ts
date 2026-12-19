@@ -4,6 +4,7 @@ import { In, type DataSource, type Repository } from "typeorm";
 import type { AppLogger } from "../../observability/logger";
 import { logger as globalLogger } from "../../observability/logger";
 import { Investment } from "../../models/Investment.model";
+import { isInvestmentFundingMemo } from "../../utils/stellar-memo";
 import { Invoice } from "../../models/Invoice.model";
 import { SorobanEventLog } from "../../models/SorobanEventLog.model";
 import { SorobanIndexerCheckpoint } from "../../models/SorobanIndexerCheckpoint.model";
@@ -491,7 +492,11 @@ export class EventIndexerService {
         if (fencingToken && !(await this.renewCheckpointLease(fencingToken))) {
           throw new Error("Soroban indexer batch lease was lost before projection.");
         }
-        await this.applyEventStateTransition(event);
+        const applied = await this.applyEventStateTransition(event);
+        if (!applied) {
+          highestProcessedLedger = Math.max(highestProcessedLedger, event.ledger);
+          continue;
+        }
         await this.investorInsightsService?.processEvent(event);
 
         if (this.eventBus) {
@@ -775,7 +780,7 @@ export class EventIndexerService {
       .execute();
   }
 
-  private async applyEventStateTransition(event: DecodedSorobanEvent): Promise<void> {
+  private async applyEventStateTransition(event: DecodedSorobanEvent): Promise<boolean> {
     const topic = event.topic.toLowerCase();
 
     if (topic === "create_escrow") {
@@ -825,12 +830,31 @@ export class EventIndexerService {
     if (topic === "investment_funded") {
       const investment = await this.findInvestmentForEvent(event);
       if (investment) {
+        const data =
+          event.data && typeof event.data === "object" && !Array.isArray(event.data)
+            ? (event.data as Record<string, unknown>)
+            : {};
+        const memoType = data.memo_type ?? data.memoType;
+        const memoValue = data.memo ?? data.memoValue ?? data.memo_value;
+        if (
+          !isInvestmentFundingMemo(
+            memoType,
+            memoValue,
+            investment.invoiceId,
+            investment.id
+          )
+        ) {
+          return false;
+        }
         investment.status = InvestmentStatus.CONFIRMED;
         investment.transactionHash = event.txHash;
         investment.fundingBlock = String(event.ledger);
+        investment.stellarMemoType = memoType as Investment["stellarMemoType"];
+        investment.stellarMemo = memoValue as string;
         await this.investmentRepository?.save(investment);
       }
     }
+    return true;
   }
 
   private extractSettlementProceeds(event: DecodedSorobanEvent): string {

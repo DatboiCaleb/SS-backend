@@ -1,3 +1,4 @@
+import { rpc as SorobanRpc } from "@stellar/stellar-sdk";
 import {
   PaymentDistributorContractService,
   PayoutRecipient,
@@ -8,6 +9,7 @@ import { ServiceError } from "../../utils/service-error";
 export interface BulkPayoutWizardConfig {
   contractId: string;
   rpcUrl: string;
+  server?: SorobanRpc.Server;
   networkPassphrase: string;
   platformSecretKey: string;
   feeRecipient: string;
@@ -78,6 +80,7 @@ export class BulkPayoutWizard {
     this.distributor = new PaymentDistributorContractService({
       contractId: config.contractId,
       rpcUrl: config.rpcUrl,
+      server: config.server,
       networkPassphrase: config.networkPassphrase,
       platformSecretKey: config.platformSecretKey,
       logger: config.logger,
@@ -97,6 +100,11 @@ export class BulkPayoutWizard {
       if (existing) {
         existing.count += 1;
         existing.totalAmount += payout.amountStroops;
+        const recipient = recipients.find((r) => r.address === payout.address);
+        if (recipient) {
+          recipient.amountStroops =
+            BigInt(recipient.amountStroops) + payout.amountStroops;
+        }
       } else {
         addressMap.set(payout.address, { count: 1, totalAmount: payout.amountStroops });
         recipients.push({ address: payout.address, amountStroops: payout.amountStroops });
@@ -139,7 +147,7 @@ export class BulkPayoutWizard {
     if (!balanceCheck.sufficient) {
       throw new ServiceError(
         "insufficient_escrow_balance",
-        `Escrow balance ${balanceCheck.escrowBalance} is insufficient for required ${balanceCheck.requiredAmount}`,
+        `insufficient_escrow_balance: Escrow balance ${balanceCheck.escrowBalance} is insufficient for required ${balanceCheck.requiredAmount}`,
         422,
         { shortfall: balanceCheck.shortfall?.toString() }
       );

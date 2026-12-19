@@ -264,8 +264,13 @@ export class InvoiceDraftService {
       throw new ServiceError("DRAFT_EXPIRED", "Draft has expired", 410);
     }
 
+    const draftData =
+      typeof draft.draftData === "string"
+        ? (JSON.parse(draft.draftData) as DraftData)
+        : ((draft.draftData as DraftData) ?? {});
+
     return {
-      ...(draft.draftData as DraftData),
+      ...draftData,
       id: draft.id,
       revision: draft.revision,
       lastSavedAt: draft.lastSavedAt,

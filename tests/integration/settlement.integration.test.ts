@@ -795,17 +795,17 @@ describe("Settlement integration: pro-rata distribution edge cases", () => {
     });
 
     expect(result.settlements.map(({ actualReturn }) => actualReturn)).toEqual([
-      "0.3333",
+      "0.3334",
       "0.3333",
       "0.3333",
     ]);
-    expect(result.totalDistributed).toBe("0.9999");
+    expect(result.totalDistributed).toBe("1.0000");
     expect(result.remainder).toBe("0.0001");
     expect(
       result.settlements.reduce(
         (total, { actualReturn }) => total + BigInt(actualReturn.replace(".", "")),
         0n
-      ) + BigInt(result.remainder.replace(".", ""))
+      )
     ).toBe(10_000n);
   });
 

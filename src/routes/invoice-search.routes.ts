@@ -74,7 +74,9 @@ export function createInvoiceSearchHandler(searchService: InvoiceSearchService) 
         400,
         "Request validation failed.",
         "VALIDATION_ERROR",
-        parsed.error.issues.map((issue) => issue.message)
+        parsed.error.issues.map((issue) =>
+          `${issue.path.join(".") || "query"}: ${issue.message}`
+        )
       );
     }
     const value = parsed.data;

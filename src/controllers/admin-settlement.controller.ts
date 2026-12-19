@@ -69,6 +69,16 @@ export class AdminSettlementController {
         });
       }
 
+      if (req.body?.repaymentAmount === undefined || req.body?.repaymentAmount === null) {
+        return res.status(400).json({
+          success: false,
+          error: {
+            code: "MISSING_FIELDS",
+            message: "repaymentAmount is required",
+          },
+        });
+      }
+
       const repaymentAmount = normalizeRepaymentAmount(req.body?.repaymentAmount);
       if (!repaymentAmount) {
         return res.status(400).json({

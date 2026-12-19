@@ -25,7 +25,7 @@ const silentLogger = {
   debug: () => undefined,
 } as unknown as AppLogger;
 
-const WALLET = "GALICE0000000000000000000000000000000000000000000000000000AA";
+const WALLET = "G" + "A".repeat(55);
 const KEY = "CKEYGATED00000000000000000000000000000000000000000000000000AA";
 
 describeWithDatabase("subscription holding projection on PostgreSQL (issue #895)", () => {

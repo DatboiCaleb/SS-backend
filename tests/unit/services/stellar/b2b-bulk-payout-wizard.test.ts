@@ -34,6 +34,7 @@ describe("BulkPayoutWizard (Enterprise Bulk Affiliate Payout Distribution)", () 
     return new BulkPayoutWizard({
       contractId,
       rpcUrl,
+      server: rpc,
       networkPassphrase,
       platformSecretKey,
       feeRecipient,

@@ -27,12 +27,16 @@ export function computeInvestorReturn(
   assertBigInt(totalFundedStroops, "Total funded amount");
   assertBigInt(settledProceedsStroops, "Settled proceeds");
 
-  if (totalFundedStroops <= 0n) {
-    throw new InvestorReturnValidationError("Total funded amount must be greater than zero");
+  if (
+    investorFundedStroops < 0n ||
+    totalFundedStroops < 0n ||
+    settledProceedsStroops < 0n
+  ) {
+    throw new InvestorReturnValidationError("All amounts must be non-negative");
   }
 
-  if (investorFundedStroops < 0n || settledProceedsStroops < 0n) {
-    throw new InvestorReturnValidationError("All amounts must be non-negative");
+  if (totalFundedStroops === 0n) {
+    throw new InvestorReturnValidationError("Total funded amount cannot be zero");
   }
 
   if (investorFundedStroops > totalFundedStroops) {
