@@ -126,6 +126,7 @@ export async function bootstrap(): Promise<{
   const documentExportCleanup = documentExportService.startCleanupSchedule(
     parsePositiveIntegerEnv("DOCUMENT_EXPORT_CLEANUP_INTERVAL_MS", 60 * 60 * 1000),
   );
+  setImmediate(() => void documentExportService.drainQueue());
   // One state machine shared by every service that changes invoice status,
   // so transitions are validated, recorded and notified the same way.
   // Funded, settled, rejected and approved events fan out through the queued

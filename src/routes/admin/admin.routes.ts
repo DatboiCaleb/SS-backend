@@ -9,6 +9,8 @@ import { requireAdminRole } from "@/middleware/require-admin-role.middleware";
 import type { AuthService } from "@/services/auth.service";
 import type { AclService } from "@/services/acl.service";
 import type { InvoiceService } from "@/services/invoice.service";
+import type { InvestmentService } from "@/services/investment.service";
+import { createAdminInvestmentEligibilityRouter } from "./investment-eligibility.routes";
 import type { InvestorInsightsService } from "@/services/investor-insights.service";
 import type { AdminUserService } from "@/services/admin-user.service";
 import { createAdminUsersRouter } from "./users.routes";
@@ -54,6 +56,7 @@ export interface AdminRouterDependencies {
   authService: AuthService;
   aclService?: AclService;
   invoiceService?: InvoiceService;
+  investmentService?: InvestmentService;
   investorInsightsService?: InvestorInsightsService;
   /** Optional: enables the /users management endpoints (admin JWT required). */
   adminUserService?: AdminUserService;
@@ -121,6 +124,7 @@ export function createAdminRouter({
   authService,
   aclService,
   invoiceService,
+  investmentService,
   adminUserService,
   extensionService: _extensionService,
   metricsService: _metricsService,
@@ -262,26 +266,16 @@ export function createAdminRouter({
       const authenticateJWT = createAuthMiddleware(authService);
       const requireAdminJWT = requireAdmin(adminWallets);
 
-      router.get(
-        "/invoices",
-        authenticateJWT,
-        requireAdminJWT,
-        (req, res) => {
-          listInvoices(req, res, invoiceService);
-        }
-      );
+      router.get("/invoices", authenticateJWT, requireAdminJWT, (req, res) => {
+        listInvoices(req, res, invoiceService);
+      });
 
-      router.patch(
-        "/invoices/:invoiceId",
-        authenticateJWT,
-        requireAdminJWT,
-        (req, res) => {
-          reviewInvoice(req, res, invoiceService, invoiceEscrowContractService, async (sellerId) => {
-            const seller = await dataSource.getRepository(User).findOne({ where: { id: sellerId } });
-            return seller?.stellarAddress ?? "UNKNOWN";
-          });
-        }
-      );
+      router.patch("/invoices/:invoiceId", authenticateJWT, requireAdminJWT, (req, res) => {
+        reviewInvoice(req, res, invoiceService, invoiceEscrowContractService, async (sellerId) => {
+          const seller = await dataSource.getRepository(User).findOne({ where: { id: sellerId } });
+          return seller?.stellarAddress ?? "UNKNOWN";
+        });
+      });
     }
   }
 
@@ -400,6 +394,11 @@ export function createAdminRouter({
   // ---- Fee schedule management (issue #592) ----
   if (feeScheduleService) {
     router.use("/", createAdminFeesRouter(feeScheduleService));
+  }
+
+  // ---- Investment eligibility audit evidence (issue #1018) ----
+  if (investmentService) {
+    router.use("/", createAdminInvestmentEligibilityRouter({ investmentService }));
   }
 
   // ---- Waitlist management (issue #599) ----
