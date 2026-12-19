@@ -39,6 +39,33 @@ export interface BenchmarkUpdatedEvent {
   inputCount?: number;
 }
 
+export const BENCHMARK_SOURCE_DATASET = "invoice_settlements" as const;
+
+/** Source dataset and immutable reference behind a benchmark valuation (issue #1022). */
+export interface BenchmarkSourceView {
+  dataset: typeof BENCHMARK_SOURCE_DATASET;
+  /** Snapshot id that produced the valuation; null for legacy rows without one. */
+  reference: string | null;
+  /** Latest source data timestamp considered, when recorded. */
+  datasetCutoff: string | null;
+  /** Contract event that published the value, when recorded. */
+  eventId: string | null;
+}
+
+/** Valuation timestamp and methodology metadata carried by benchmark responses (issue #1022). */
+export interface BenchmarkValuationView {
+  /**
+   * Stable as-of timestamp of the underlying data: datasetCutoff when recorded,
+   * otherwise the calculation time. Never later than the source data it came from.
+   */
+  asOf: string;
+  /** When the valuation snapshot was calculated/published. */
+  calculatedAt: string;
+  /** Registered formula version (methodology identifier) that produced the value. */
+  methodologyVersion: string;
+  source: BenchmarkSourceView;
+}
+
 /** Methodology metadata carried by every benchmark response (issue #893). */
 export interface BenchmarkMethodologyView {
   method: string;
@@ -50,7 +77,7 @@ export interface BenchmarkMethodologyView {
   daysToSettleBasis: BenchmarkMethodology["daysToSettleBasis"];
 }
 
-export interface SectorBenchmarkView {
+export interface SectorBenchmarkView extends BenchmarkValuationView {
   sector: string;
   avgYield: string;
   /** Realized settlement duration in days, not scheduled invoice tenor. */
@@ -61,7 +88,7 @@ export interface SectorBenchmarkView {
   methodology: BenchmarkMethodologyView;
 }
 
-export interface BenchmarkSnapshotView {
+export interface BenchmarkSnapshotView extends BenchmarkValuationView {
   id: string;
   sector: string;
   method: string;
@@ -338,7 +365,12 @@ export class BenchmarkService {
       );
     }
 
-    const view = toView(row);
+    const snapshot = row.snapshotId
+      ? await this.dataSource
+          .getRepository(SectorBenchmarkSnapshot)
+          .findOneBy({ id: row.snapshotId })
+      : null;
+    const view = toView(row, snapshot);
     await this.cache.set(cacheKey, view);
     return view;
   }
@@ -442,15 +474,30 @@ export class BenchmarkService {
   }
 }
 
-function toView(row: SectorBenchmark): SectorBenchmarkView {
+function toView(
+  row: SectorBenchmark,
+  snapshot: SectorBenchmarkSnapshot | null = null
+): SectorBenchmarkView {
   const methodology = getMethodology(row.formulaVersion);
+  const updatedAt = isoOrNull(row.updatedAt) ?? new Date(0).toISOString();
+  const datasetCutoff = isoOrNull(row.datasetCutoff);
+  const calculatedAt = isoOrNull(snapshot?.createdAt) ?? updatedAt;
   return {
     sector: row.sector,
     avgYield: fixed2(row.avgYield),
     avgDaysToSettle: fixed2(row.avgDaysToSettle),
     defaultRate: fixed2(row.defaultRate),
     sampleCount: row.sampleCount,
-    updatedAt: new Date(row.updatedAt).toISOString(),
+    asOf: datasetCutoff ?? calculatedAt,
+    calculatedAt,
+    methodologyVersion: row.formulaVersion,
+    source: {
+      dataset: BENCHMARK_SOURCE_DATASET,
+      reference: snapshot?.id ?? row.snapshotId ?? null,
+      datasetCutoff,
+      eventId: snapshot?.sourceEventId ?? row.lastEventId ?? null,
+    },
+    updatedAt,
     methodology: {
       method: row.method,
       formulaVersion: row.formulaVersion,
@@ -464,7 +511,8 @@ function toView(row: SectorBenchmark): SectorBenchmarkView {
 }
 
 function toSnapshotView(row: SectorBenchmarkSnapshot): BenchmarkSnapshotView {
-  const datasetCutoff = row.datasetCutoff ? new Date(row.datasetCutoff).toISOString() : null;
+  const createdAt = isoOrNull(row.createdAt) ?? new Date(0).toISOString();
+  const datasetCutoff = isoOrNull(row.datasetCutoff);
   const avgYield = fixed2(row.avgYield);
   const avgDaysToSettle = fixed2(row.avgDaysToSettle);
   const defaultRate = fixed2(row.defaultRate);
@@ -494,8 +542,22 @@ function toSnapshotView(row: SectorBenchmarkSnapshot): BenchmarkSnapshotView {
     superseded: row.superseded,
     contentHash: row.contentHash,
     integrityVerified: recomputed === row.contentHash,
-    createdAt: new Date(row.createdAt).toISOString(),
+    asOf: datasetCutoff ?? createdAt,
+    calculatedAt: createdAt,
+    methodologyVersion: row.formulaVersion,
+    source: {
+      dataset: BENCHMARK_SOURCE_DATASET,
+      reference: row.id,
+      datasetCutoff,
+      eventId: row.sourceEventId,
+    },
+    createdAt,
   };
+}
+
+function isoOrNull(value: unknown): string | null {
+  const date = asValidDate(value);
+  return date ? date.toISOString() : null;
 }
 
 /** Stored decimals as two-place strings, whatever the driver returns. */
