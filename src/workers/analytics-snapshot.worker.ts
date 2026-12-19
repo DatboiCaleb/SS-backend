@@ -77,6 +77,9 @@ export interface ScheduleAnalyticsSnapshotJobOptions {
    * Base delay between retries in milliseconds (default: 1000).
    */
   retryDelayMs?: number;
+
+  /** Skips scheduled runs while maintenance mode is enabled (default: never). */
+  isMaintenanceMode?: () => boolean;
 }
 
 /**
@@ -332,6 +335,7 @@ export function scheduleAnalyticsSnapshotJob(
   let interval: ReturnType<typeof setInterval> | null = null;
   let stopped = false;
   let activeTask: Promise<unknown> | null = null;
+  const isMaintenanceMode = options?.isMaintenanceMode ?? (() => false);
 
   const trackTask = <T>(promise: Promise<T>): Promise<T> => {
     activeTask = promise.catch(() => undefined);

@@ -23,6 +23,7 @@ import {
 import type { InvestmentNotifier } from "../lib/invoice-notifications";
 import { logger } from "../observability/logger";
 import { stroopsToXlm } from "../lib/stellar-format";
+import { createInvestmentFundingMemo } from "../utils/stellar-memo";
 import { truncateWalletAddress } from "../lib/kyc";
 import type { InvestorRiskProfileService } from "./investor-risk-profile.service";
 
@@ -988,6 +989,8 @@ export class InvestmentService {
           const expectedReturn = amount.times(faceAmount.dividedBy(netAmount)).toDecimalPlaces(4);
 
           // 8. Create investment
+          const investmentId = randomUUID();
+          const fundingMemo = createInvestmentFundingMemo(invoiceId, investmentId);
           const investment = transactionalEntityManager.create(Investment, {
             id: investmentId,
             invoiceId,

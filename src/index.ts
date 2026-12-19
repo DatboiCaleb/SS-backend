@@ -50,8 +50,19 @@ import { createInvoiceMaturityWorker, SettlementEventBus } from "./workers/invoi
 import { createRatingsLeaderboardService } from "./services/ratings-leaderboard.service";
 import { createDividendCycleService } from "./services/dividend-cycle.service";
 import { createOnboardingService } from "./services/onboarding.service";
-import { createSubscriptionStatusService } from "./services/subscription-status.service";
+import {
+  createSubscriptionStatusService,
+  loadSubscriptionStatusCacheTtlSeconds,
+} from "./services/subscription-status.service";
+import { createSubscriptionHoldingProjection } from "./services/subscription-holding-projection.service";
 import { createSorobanSubscriptionReader } from "./services/stellar/soroban-subscription-reader";
+import { loadSubscriptionGracePolicy } from "./lib/subscription-grace-policy";
+import { createSubscriptionLifecycleService } from "./services/subscription-lifecycle.service";
+import {
+  loadSubscriptionGraceSweepIntervalMs,
+  scheduleSubscriptionGraceJob,
+} from "./workers/subscription-grace.worker";
+import { KeySubscription } from "./models/KeySubscription.model";
 import {
   createLockUpOnFundingEffect,
   createSecondaryMarketService,
@@ -61,6 +72,7 @@ import { createWatchlistService } from "./services/watchlist.service";
 import { createInvestorInsightsService } from "./services/investor-insights.service";
 import { createSettlementWorker } from "./workers/settlement.worker";
 import { scheduleAnalyticsSnapshotJob } from "./workers/analytics-snapshot.worker";
+import { MaintenanceModeService } from "./services/maintenance-mode.service";
 import {
   scheduleSubscriptionExpiryJob,
   buildSubscriptionExpiryNotifier,
@@ -90,6 +102,7 @@ export async function bootstrap(): Promise<{
 }> {
   const config = getConfig();
   const maintenanceMode = new MaintenanceModeService(config.maintenance);
+  const isMaintenanceMode = () => maintenanceMode.isEnabled();
 
   await ensureDatabaseReady(dataSource);
 
@@ -224,12 +237,24 @@ export async function bootstrap(): Promise<{
       : undefined;
 
   const marketplaceService = createMarketplaceService(dataSource);
-  const kycService = new KycService(
-    dataSource,
-    config.kyc.webhookSecret ?? "",
-    logger,
-    notificationService
-  );
+  const kycWebhookKeys: KycWebhookKeyRing = {
+    current: {
+      id: config.kyc.webhookKeyId,
+      secret: config.kyc.webhookSecret ?? "",
+    },
+    ...(config.kyc.webhookPreviousSecret &&
+    config.kyc.webhookPreviousKeyId &&
+    config.kyc.webhookPreviousSecretExpiresAt
+      ? {
+          previous: {
+            id: config.kyc.webhookPreviousKeyId,
+            secret: config.kyc.webhookPreviousSecret,
+            expiresAt: config.kyc.webhookPreviousSecretExpiresAt,
+          },
+        }
+      : {}),
+  };
+  const kycService = new KycService(dataSource, kycWebhookKeys, logger, notificationService);
 
   // Keep process.env.TERMS_VERSION aligned with resolved config for services
   // that read the env directly (acknowledgement gate in InvestmentService).
@@ -275,6 +300,16 @@ export async function bootstrap(): Promise<{
   // on-chain key balance, so the status service reads through Soroban rather
   // than a projected table. Without a configured contract there is nothing to
   // read, so the route stays unmounted rather than failing every request.
+  // Issue #896 — grace periods per subscription type. Invalid or out-of-bounds
+  // configuration stops startup rather than granting the wrong amount of access.
+  const subscriptionGracePolicy = loadSubscriptionGracePolicy();
+  const subscriptionGraceSweepIntervalMs = loadSubscriptionGraceSweepIntervalMs();
+  const subscriptionLifecycle = createSubscriptionLifecycleService(dataSource, {
+    policy: subscriptionGracePolicy,
+    logger,
+  });
+  projections.eventBus.register(subscriptionLifecycle);
+
   const subscriptionStatusService = sorobanConfig.subscriptionContractId
     ? createSubscriptionStatusService({
         holdingReader: createSorobanSubscriptionReader({
@@ -283,8 +318,27 @@ export async function bootstrap(): Promise<{
           logger,
         }),
         logger,
+        cacheTtlSeconds: loadSubscriptionStatusCacheTtlSeconds(),
+        gracePolicy: subscriptionGracePolicy,
+        resolveSubscriptionType: async ({ wallet, keyId }) =>
+          (
+            await dataSource
+              .getRepository(KeySubscription)
+              .findOne({ where: { wallet, keyId }, select: { id: true, subscriptionType: true } })
+          )?.subscriptionType ?? null,
       })
     : undefined;
+
+  // Issue #895 — holding changes are projected into key_subscriptions and, once
+  // committed, evict the affected cached entitlements. Before this, the status
+  // service's own handler was never registered, so a sale stayed cached for
+  // the full TTL.
+  projections.eventBus.register(
+    createSubscriptionHoldingProjection(dataSource, {
+      statusService: subscriptionStatusService,
+      logger,
+    })
+  );
 
   // ---- Feature: Secondary Market ----
 
@@ -297,7 +351,7 @@ export async function bootstrap(): Promise<{
   const investorInsightsService = createInvestorInsightsService(dataSource);
 
   // ---- Feature: Settlement Worker ----
-  const settlementWorker = createSettlementWorker(dataSource, settlementService);
+  const settlementWorker = createSettlementWorker(dataSource, settlementService, isMaintenanceMode);
   const pendingStellarConfirmationWorker = invoiceEscrowContract
     ? new PendingStellarConfirmationWorker(
         dataSource,
@@ -366,6 +420,7 @@ export async function bootstrap(): Promise<{
     dividendReconciliationService,
     royaltyStatementsService: new RoyaltyStatementsService(dataSource),
     subscriptionStatusService,
+    subscriptionGracePolicy,
     onboardingService,
     swapService: projections.swapService,
     aclService: projections.aclService,
@@ -423,7 +478,7 @@ export async function bootstrap(): Promise<{
   maturityWorker.start();
 
   // ---- Start daily analytics snapshot cron (midnight UTC) ----
-  const snapshotScheduler = scheduleAnalyticsSnapshotJob(dataSource, isMaintenanceMode);
+  const snapshotScheduler = scheduleAnalyticsSnapshotJob(dataSource, { isMaintenanceMode });
 
   // ---- Start daily subscription expiry notification check (midnight UTC) ----
   const subscriptionExpiryNotifier = buildSubscriptionExpiryNotifier(
@@ -435,6 +490,13 @@ export async function bootstrap(): Promise<{
     subscriptionExpiryNotifier,
     logger
   );
+
+  // ---- Subscription grace lifecycle (issue #896): startup catch-up, then every minute ----
+  const subscriptionGraceScheduler = scheduleSubscriptionGraceJob(subscriptionLifecycle, {
+    intervalMs: subscriptionGraceSweepIntervalMs,
+    logger,
+    isMaintenanceMode,
+  });
 
   // ---- Start settlement worker cron (hourly) ----
   settlementWorker.start("0 * * * *");
@@ -496,6 +558,7 @@ export async function bootstrap(): Promise<{
     void maturityWorker.stop();
     snapshotScheduler.stop();
     subscriptionExpiryScheduler.stop();
+    subscriptionGraceScheduler.stop();
     listingExpirySweep.stop();
     settlementWorker.stop();
     if (pendingStellarConfirmationWorker) {

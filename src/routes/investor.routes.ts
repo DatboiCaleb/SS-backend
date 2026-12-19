@@ -24,6 +24,8 @@ export interface InvestorRouterDependencies {
   accreditationService?: InvestorAccreditationService;
   /** Enables GET /:wallet/settlements and its CSV export (issue #782). */
   settlementHistoryService?: InvestorSettlementHistoryService;
+  /** Enables POST /export for capability-bound document downloads. */
+  downloadCapabilityService?: DownloadCapabilityService;
 }
 
 const MAX_DOCUMENT_REFERENCE_LENGTH = 512;
@@ -39,6 +41,7 @@ export function createInvestorRouter({
   riskProfileService,
   accreditationService,
   settlementHistoryService,
+  downloadCapabilityService,
 }: InvestorRouterDependencies): Router {
   const router = Router();
   const auth = createAuthMiddleware(authService);
@@ -221,7 +224,8 @@ export function createInvestorRouter({
       } catch (error) {
         next(mapServiceError(error));
       }
-    );
+    }
+  );
 
   router.get(
     "/payouts/export/csv",
@@ -240,8 +244,8 @@ export function createInvestorRouter({
       } catch (error) {
         next(mapServiceError(error));
       }
-    );
-  }
+    }
+  );
 
   if (downloadCapabilityService) {
     router.post(

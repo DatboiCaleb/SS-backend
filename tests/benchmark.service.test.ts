@@ -5,6 +5,7 @@ import {
   scheduledTenorDays,
 } from "../src/services/benchmark.service";
 import { SectorBenchmark } from "../src/models/SectorBenchmark.model";
+import { SectorBenchmarkSnapshot } from "../src/models/SectorBenchmarkSnapshot.model";
 import { Invoice } from "../src/models/Invoice.model";
 import { InvoiceStatusHistory } from "../src/models/InvoiceStatusHistory.model";
 import { InvoiceStatus } from "../src/types/enums";
@@ -38,26 +39,48 @@ function createFakeDataSource(
   settledAtByInvoice: Record<string, Date> = {},
 ) {
   const saved = [...benchmarks];
+  const snapshots: SectorBenchmarkSnapshot[] = [];
+  const matches = (row: object, where: object) =>
+    Object.entries(where).every(([k, v]) => (row as Record<string, unknown>)[k] === v);
 
-  return {
-    getRepository: (entity: unknown) => {
+  const getRepository = (entity: unknown) => {
       if (entity === SectorBenchmark) {
         return {
-          findOneBy: async (where: { sector: string }) =>
-            saved.find((b) => b.sector === where.sector) ?? null,
+          findOneBy: async (where: Partial<SectorBenchmark>) =>
+            saved.find((b) => matches(b, where)) ?? null,
+          find: async ({ where }: { where: Partial<SectorBenchmark> }) =>
+            saved.filter((b) => matches(b, where)),
           create: (data: Partial<SectorBenchmark>) => ({ ...data }) as SectorBenchmark,
           save: async (row: SectorBenchmark) => {
-            const idx = saved.findIndex((b) => b.sector === row.sector);
+            const idx = saved.findIndex(
+              (b) => b.sector === row.sector && b.formulaVersion === row.formulaVersion,
+            );
             const full = {
               ...row,
               id: row.id ?? `bench-${saved.length + 1}`,
               sampleCount: row.sampleCount ?? 0,
               lastEventId: row.lastEventId ?? null,
               createdAt: row.createdAt ?? new Date(),
-              updatedAt: row.updatedAt ?? new Date(),
+              updatedAt: new Date(),
             } as SectorBenchmark;
             if (idx >= 0) saved[idx] = full;
             else saved.push(full);
+            return full;
+          },
+        };
+      }
+      if (entity === SectorBenchmarkSnapshot) {
+        return {
+          findOneBy: async (where: Partial<SectorBenchmarkSnapshot>) =>
+            snapshots.find((s) => matches(s, where)) ?? null,
+          create: (data: Partial<SectorBenchmarkSnapshot>) => ({ ...data }) as SectorBenchmarkSnapshot,
+          save: async (row: SectorBenchmarkSnapshot) => {
+            const full = {
+              ...row,
+              id: `snap-${snapshots.length + 1}`,
+              createdAt: new Date(),
+            } as SectorBenchmarkSnapshot;
+            snapshots.push(full);
             return full;
           },
         };
@@ -85,7 +108,12 @@ function createFakeDataSource(
         };
       }
       throw new Error(`Unexpected entity in test fake: ${String(entity)}`);
-    },
+  };
+
+  return {
+    getRepository,
+    transaction: async (work: (manager: { getRepository: typeof getRepository }) => unknown) =>
+      work({ getRepository }),
   } as unknown as DataSource;
 }
 
@@ -168,6 +196,45 @@ describe("BenchmarkService", () => {
     expect(comparison.invoice.daysToSettle).toBeNull();
     expect(comparison.invoice.settledAt).toBeNull();
     expect(comparison.benchmark?.avgYield).toBe("6.50");
+  });
+
+  it("flags realized settlement days as not comparable with a legacy benchmark (#893)", async () => {
+    const service = new BenchmarkService(createFakeDataSource([], [makeInvoice()]));
+    await service.ingestBenchmarkUpdated({
+      sector: "logistics",
+      avgYield: "6.50",
+      avgDaysToSettle: "45.00",
+      defaultRate: "2.10",
+    });
+
+    const comparison = await service.getInvoiceBenchmark("invoice-1");
+
+    expect(comparison.benchmark?.methodology.formulaVersion).toBe("0");
+    expect(comparison.comparability).toEqual({
+      realizedSettlementDays: false,
+      reason: "Formula version 0 does not measure realized settlement days.",
+    });
+  });
+
+  it("compares realized settlement days with a realized-basis benchmark (#893)", async () => {
+    const service = new BenchmarkService(createFakeDataSource([], [makeInvoice()]));
+    await service.ingestBenchmarkUpdated({
+      sector: "logistics",
+      avgYield: "6.50",
+      avgDaysToSettle: "45.00",
+      defaultRate: "2.10",
+      formulaVersion: "1",
+      datasetCutoff: "2026-12-31T00:00:00Z",
+      inputCount: 30,
+    });
+
+    const comparison = await service.getInvoiceBenchmark("invoice-1");
+
+    expect(comparison.benchmark?.methodology).toMatchObject({
+      formulaVersion: "1",
+      daysToSettleBasis: "realized",
+    });
+    expect(comparison.comparability).toEqual({ realizedSettlementDays: true, reason: null });
   });
 
   it("returns a null benchmark when the invoice has no sector data", async () => {

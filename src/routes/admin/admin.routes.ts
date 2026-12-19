@@ -32,12 +32,19 @@ import { createAdminAnalyticsTrendsRouter } from "./analytics-trends.routes";
 import { createAdminSettlementRouter } from "./settlement.routes";
 import { createAdminFeesRouter } from "./fees.routes";
 import { createWaitlistRouter } from "./waitlist.routes";
+import { createAdminPoolRebalancesRouter } from "./pool-rebalances.routes";
+import {
+  createPoolRebalancePlanService,
+  type PoolRebalanceExecutor,
+} from "@/services/pool-rebalance-plan.service";
 import { AppError, PublicAppError } from "@/utils/http-error";
 import { ServiceError } from "@/utils/service-error";
 import { logger } from "@/observability/logger";
 import type { AuthenticatedRequest } from "@/types/auth";
 import { listInvoices } from "./list-invoices";
 import { reviewInvoice } from "./review-invoice";
+import { createMaintenanceRouter } from "./maintenance.routes";
+import type { MaintenanceModeService } from "@/services/maintenance-mode.service";
 import type { WaitlistService } from "@/services/waitlist.service";
 import type { NotificationDispatcher } from "@/lib/notification-dispatcher";
 
@@ -63,6 +70,10 @@ export interface AdminRouterDependencies {
   waitlistService?: WaitlistService;
   notificationService?: import("@/services/notification.service").NotificationService;
   notificationDispatcher?: NotificationDispatcher;
+  maintenanceMode?: MaintenanceModeService;
+  logger?: typeof logger;
+  /** Optional: submits approved pool rebalances (issue #900). Without it, execute returns 503. */
+  poolRebalanceExecutor?: PoolRebalanceExecutor;
 }
 
 interface ExtensionReviewBody {
@@ -121,6 +132,9 @@ export function createAdminRouter({
   waitlistService: _waitlistService,
   notificationService: _notificationService,
   notificationDispatcher,
+  maintenanceMode,
+  logger: appLogger = logger,
+  poolRebalanceExecutor,
 }: AdminRouterDependencies): Router {
   const router = Router();
 
@@ -367,6 +381,16 @@ export function createAdminRouter({
       const analyticsSnapshotService = createAnalyticsSnapshotService(dataSource);
       return createAdminAnalyticsTrendsRouter({ analyticsSnapshotService });
     })
+  );
+
+  // ---- Pool rebalance dry-run and snapshot-bound execution (issue #900) ----
+  router.use(
+    "/pools",
+    lazyRouter(() =>
+      createAdminPoolRebalancesRouter(
+        createPoolRebalancePlanService(dataSource, { executor: poolRebalanceExecutor })
+      )
+    )
   );
 
   if (adminSettlementService) {

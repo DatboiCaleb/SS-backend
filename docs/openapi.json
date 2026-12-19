@@ -965,7 +965,17 @@
           },
           "subscribed": {
             "type": "boolean",
-            "description": "True when the balance meets the minimum and has not expired."
+            "description": "True when the balance meets the minimum and the subscription is active or in its grace period."
+          },
+          "state": {
+            "type": "string",
+            "enum": ["active", "grace", "expired", "insufficient_holding"],
+            "description": "Access state (issue #896). 'grace' keeps access for the configured grace period after the subscription lapses; 'expired' is terminal until renewal; 'insufficient_holding' means the balance is below the minimum, which no grace period covers."
+          },
+          "graceEndsAt": {
+            "type": "string",
+            "nullable": true,
+            "description": "RFC 3339 time grace ends (or ended); null unless the subscription has lapsed."
           },
           "balance": {
             "type": "string",
@@ -1000,12 +1010,43 @@
           "wallet",
           "keyId",
           "subscribed",
+          "state",
+          "graceEndsAt",
           "balance",
           "minBalance",
           "daysRemaining",
           "ledger",
           "checkedAt"
         ]
+      },
+      "SubscriptionGracePolicy": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "array",
+            "items": { "type": "string", "enum": ["active", "grace", "expired"] }
+          },
+          "defaultType": {
+            "type": "string",
+            "description": "Type used for subscriptions without a configured type."
+          },
+          "defaultGraceHours": { "type": "number", "minimum": 0 },
+          "graceHoursByType": {
+            "type": "object",
+            "additionalProperties": { "type": "number", "minimum": 0 },
+            "description": "Grace period in hours per subscription type."
+          },
+          "bounds": {
+            "type": "object",
+            "properties": {
+              "minGraceHours": { "type": "number" },
+              "maxGraceHours": { "type": "number" },
+              "absoluteMaxGraceHours": { "type": "number" }
+            },
+            "required": ["minGraceHours", "maxGraceHours", "absoluteMaxGraceHours"]
+          }
+        },
+        "required": ["states", "defaultType", "defaultGraceHours", "graceHoursByType", "bounds"]
       },
       "OnboardingStatus": {
         "type": "object",
@@ -2408,6 +2449,67 @@
         }
       }
     },
+    "/api/v1/admin/pools/{poolId}/rebalances/dry-run": {
+      "get": {
+        "summary": "Dry-run the pending pool rebalance",
+        "description": "Read-only report for the latest pending rebalance proposal of a pool (issue #900): the transfers it implies (source, target, amount in the pool's smallest unit), each checked against POOL_REBALANCE_MAX_TRANSFER_AMOUNT and POOL_REBALANCE_MAX_TOTAL_TRANSFER_AMOUNT, the validation outcome, and a snapshot_id that execution must present. Has no side effects. Admin only.",
+        "security": [{ "bearerAuth": [] }, { "adminApiKey": [] }],
+        "parameters": [
+          { "name": "poolId", "in": "path", "required": true, "schema": { "type": "string" } },
+          {
+            "name": "total_value",
+            "in": "query",
+            "required": true,
+            "description": "Current pool value as a non-negative integer in the pool's smallest unit.",
+            "schema": { "type": "string", "pattern": "^\\d+$" }
+          }
+        ],
+        "responses": {
+          "200": { "description": "Dry-run report: transfers, limits, validation { valid, executable_now, errors, warnings } and snapshot_id" },
+          "400": { "description": "INVALID_TOTAL_VALUE" },
+          "401": { "description": "Authentication required" },
+          "403": { "description": "Admin access required" },
+          "404": { "description": "REBALANCE_NOT_FOUND: no pending rebalance for this pool" }
+        }
+      }
+    },
+    "/api/v1/admin/pools/{poolId}/rebalances/{rebalanceId}/execute": {
+      "post": {
+        "summary": "Execute a reviewed pool rebalance",
+        "description": "Submits the rebalance only if the plan recomputed from live data still matches the reviewed snapshot_id, passes the transfer limits and its timelock has elapsed. Concurrent requests race on an atomic pending -> executing transition, so only one is submitted. Admin only.",
+        "security": [{ "bearerAuth": [] }, { "adminApiKey": [] }],
+        "parameters": [
+          { "name": "poolId", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "rebalanceId", "in": "path", "required": true, "schema": { "type": "string" } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["snapshot_id", "total_value"],
+                "properties": {
+                  "snapshot_id": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                  "total_value": { "type": "string", "pattern": "^\\d+$" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": { "description": "Submitted; the proposal is now executing until its PoolRebalanceExecuted event is indexed" },
+          "400": { "description": "INVALID_SNAPSHOT_ID or INVALID_TOTAL_VALUE" },
+          "401": { "description": "Authentication required" },
+          "403": { "description": "Admin access required" },
+          "404": { "description": "REBALANCE_NOT_FOUND" },
+          "409": { "description": "REBALANCE_STALE (details.reason: not_pending, superseded, snapshot_mismatch, concurrent_execution) or REBALANCE_ETA_NOT_REACHED" },
+          "422": { "description": "REBALANCE_VALIDATION_FAILED, e.g. a transfer exceeds the configured limit" },
+          "502": { "description": "REBALANCE_EXECUTION_FAILED; the proposal stays pending" },
+          "503": { "description": "REBALANCE_EXECUTOR_UNAVAILABLE" }
+        }
+      }
+    },
     "/api/v1/royalties/history": {
       "get": {
         "summary": "Creator royalty claim history",
@@ -2551,7 +2653,7 @@
     "/api/v1/subscriptions/status": {
       "get": {
         "summary": "Gated-content subscription status",
-        "description": "Whether a wallet holds the minimum key balance required to access gated content, with the expiry ledger and whole days remaining. Public by design: a content gate has to answer before the visitor is known to the platform, and the response only reflects public on-chain holdings. Cached for 30 seconds and evicted when a holding-change event is observed.",
+        "description": "Whether a wallet holds the minimum key balance required to access gated content, with the expiry ledger, whole days remaining and the access state (active, grace, expired or insufficient_holding; see /subscriptions/grace-policy). Public by design: a content gate has to answer before the visitor is known to the platform, and the response only reflects public on-chain holdings. Cached for 30 seconds and evicted when a holding-change event is observed.",
         "parameters": [
           {
             "name": "wallet",
@@ -2599,6 +2701,29 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subscriptions/grace-policy": {
+      "get": {
+        "summary": "Subscription grace-period policy",
+        "description": "Grace period per subscription type and its configured bounds (issue #896). A lapsed subscription keeps access for its type's grace period, then expires; renewal during grace cancels the expiration.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean" },
+                    "data": { "$ref": "#/components/schemas/SubscriptionGracePolicy" }
+                  },
+                  "required": ["success", "data"]
                 }
               }
             }
@@ -4056,14 +4181,61 @@
         }
       }
     },
+    "/api/v1/benchmarks/methodologies": {
+      "get": {
+        "summary": "List benchmark methodologies",
+        "description": "Registered benchmark formula versions with their method, description and days-to-settle basis (issue #893).",
+        "responses": {
+          "200": { "description": "Formula versions, oldest first" }
+        }
+      }
+    },
+    "/api/v1/benchmarks/{sector}/snapshots": {
+      "get": {
+        "summary": "Benchmark snapshot history",
+        "description": "Append-only audit trail of every value published for the sector, newest first. Each snapshot carries its method, formula version, dataset cutoff, input count, content hash and integrityVerified; previousFormulaVersion marks methodology changes and superseded marks late events that were recorded but not published (issue #893).",
+        "parameters": [
+          { "name": "sector", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "page", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "default": 1 } },
+          { "name": "limit", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 } }
+        ],
+        "responses": {
+          "200": { "description": "{ entries, total, page, limit }" }
+        }
+      }
+    },
+    "/api/v1/benchmarks/{sector}/snapshots/{snapshotId}": {
+      "get": {
+        "summary": "Read one benchmark snapshot",
+        "description": "A historical benchmark exactly as published, with its methodology and an integrity check of its content hash (issue #893).",
+        "parameters": [
+          { "name": "sector", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "snapshotId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "200": { "description": "Snapshot" },
+          "404": { "description": "BENCHMARK_SNAPSHOT_NOT_FOUND" }
+        }
+      }
+    },
     "/api/v1/benchmarks/{sector}": {
       "get": {
         "summary": "Read sector benchmarks",
+        "description": "Current benchmark for the sector from the highest registered formula version, or from formula_version when given. The methodology object identifies the method, formula version, dataset cutoff, input count and source snapshot (issue #893).",
         "parameters": [
           {
             "name": "sector",
             "in": "path",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "formula_version",
+            "in": "query",
+            "required": false,
+            "description": "Read the values of a specific registered formula version.",
             "schema": {
               "type": "string"
             }

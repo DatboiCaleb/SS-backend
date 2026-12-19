@@ -63,6 +63,10 @@ export interface AppConfig {
     intervalMs: number;
     batchSize: number;
   };
+  maintenance: {
+    enabled: boolean;
+    message: string | null;
+  };
   /** Issue #783 — secondary market listing rules. */
   secondaryMarket: {
     /** Lock-up after an invoice is funded before holdings can be listed. 0 disables. */
@@ -463,6 +467,15 @@ export function getConfig(): AppConfig {
         DEFAULT_MATURITY_BATCH_SIZE,
         "INVOICE_MATURITY_JOB_BATCH_SIZE"
       ),
+    },
+
+    maintenance: {
+      enabled: parseBoolean(
+        process.env.MAINTENANCE_MODE_ENABLED,
+        false,
+        "MAINTENANCE_MODE_ENABLED"
+      ),
+      message: process.env.MAINTENANCE_MODE_MESSAGE?.trim() || null,
     },
 
     secondaryMarket: {
