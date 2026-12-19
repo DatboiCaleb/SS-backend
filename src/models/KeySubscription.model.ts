@@ -41,6 +41,20 @@ export class KeySubscription {
   @Column({ name: "current_balance", type: "decimal", precision: 30, scale: 7, nullable: true })
   currentBalance!: string | null;
 
+  /**
+   * Position of the holding event that set `currentBalance` (issue #895).
+   * A projection applies only when it is newer by (ledger, event id), so
+   * concurrent or out-of-order holding updates converge on the latest one.
+   */
+  @Column({ name: "holding_ledger", type: "integer", nullable: true })
+  holdingLedger!: number | null;
+
+  @Column({ name: "holding_event_id", type: "varchar", length: 128, nullable: true })
+  holdingEventId!: string | null;
+
+  @Column({ name: "holding_updated_at", type: "timestamptz", nullable: true })
+  holdingUpdatedAt!: Date | null;
+
   /** Ledger at which access lapses; null when subscription does not expire */
   @Column({ name: "expiry_ledger", type: "integer", nullable: true })
   expiryLedger!: number | null;

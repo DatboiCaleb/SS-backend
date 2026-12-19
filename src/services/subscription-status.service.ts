@@ -7,6 +7,7 @@ import {
   type SubscriptionState,
 } from "../lib/subscription-grace-policy";
 import { logger as globalLogger } from "../observability/logger";
+import { recordReliabilityMetric } from "../observability/reliability-metrics";
 import type { AppLogger } from "../observability/logger";
 import type { DecodedSorobanEvent } from "../types/soroban.types";
 import {
@@ -21,6 +22,42 @@ import {
  * keeps the endpoint comfortably inside its latency budget.
  */
 export const SUBSCRIPTION_STATUS_CACHE_TTL_SECONDS = 30;
+
+/**
+ * Issue #895 — upper bound on how long a cached entitlement may be served
+ * after the chain changed, on replicas that did not see the holding event
+ * (and when an invalidation could not be delivered). Configurable through
+ * SUBSCRIPTION_STATUS_CACHE_TTL_SECONDS; never more than five minutes.
+ */
+export const MAX_SUBSCRIPTION_STATUS_CACHE_TTL_SECONDS = 300;
+
+export function loadSubscriptionStatusCacheTtlSeconds(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.SUBSCRIPTION_STATUS_CACHE_TTL_SECONDS?.trim();
+  if (!raw) return SUBSCRIPTION_STATUS_CACHE_TTL_SECONDS;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_SUBSCRIPTION_STATUS_CACHE_TTL_SECONDS) {
+    throw new Error(
+      `SUBSCRIPTION_STATUS_CACHE_TTL_SECONDS must be an integer between 1 and ${MAX_SUBSCRIPTION_STATUS_CACHE_TTL_SECONDS}.`
+    );
+  }
+  return value;
+}
+
+/** Counter names (prefixed `stellarsettle_` by the metrics registry). */
+export const SUBSCRIPTION_CACHE_METRICS = {
+  hit: "subscription_status_cache_hits_total",
+  miss: "subscription_status_cache_misses_total",
+  staleRejected: "subscription_status_cache_stale_reads_rejected_total",
+  staleWriteSkipped: "subscription_status_cache_stale_writes_skipped_total",
+  invalidatedKeys: "subscription_status_cache_invalidated_keys_total",
+  invalidations: "subscription_status_cache_invalidations_total",
+} as const;
+
+/** Which cached statuses an invalidation covers. */
+export type SubscriptionInvalidationScope =
+  | { kind: "wallet_key"; wallet: string; keyId: string }
+  | { kind: "key"; keyId: string }
+  | { kind: "all" };
 
 /**
  * Stellar closes a ledger roughly every 5 seconds, so a day is ~17,280
@@ -119,6 +156,13 @@ export class SubscriptionStatusService implements ContractEventHandler {
   private readonly cacheKeysByKeyId = new Map<string, Set<string>>();
   /** Reverse of the index, so an evicted cache key can reclaim its bookkeeping. */
   private readonly keyIdByCacheKey = new Map<string, string>();
+  /**
+   * Chain reads in progress. An invalidation that lands while a read is in
+   * flight marks it stale, so a value read before the holding change cannot
+   * be written back into the cache after the eviction (issue #895). Bounded by
+   * the number of concurrent requests.
+   */
+  private readonly inFlightReads = new Set<{ cacheKey: string; keyId: string; stale: boolean }>();
 
   constructor({
     holdingReader,
@@ -161,16 +205,47 @@ export class SubscriptionStatusService implements ContractEventHandler {
     return [SUBSCRIPTION_EVENTS.holdingChanged, SUBSCRIPTION_EVENTS.keyHoldingChanged];
   }
 
+  /** Upper bound on the age of a served answer, in seconds. */
+  getMaxStalenessSeconds(): number {
+    return this.cacheTtlSeconds;
+  }
+
   /** GET /subscriptions/status payload for one wallet/key pair. */
   async getStatus(input: { wallet: string; keyId: string }): Promise<SubscriptionStatusView> {
-    const cacheKey = `status:${input.wallet}:${input.keyId}`;
+    const cacheKey = statusCacheKey(input.wallet, input.keyId);
 
     const cached = await this.cache.get<SubscriptionStatusView>(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+      // Stale-read guard: a shared (Redis) entry can outlive this replica's
+      // bound if it was written with a longer TTL; never serve one past it.
+      const ageMs = this.now().getTime() - Date.parse(cached.checkedAt);
+      if (Number.isFinite(ageMs) && ageMs <= this.cacheTtlSeconds * 1000) {
+        recordReliabilityMetric(SUBSCRIPTION_CACHE_METRICS.hit);
+        return cached;
+      }
+      recordReliabilityMetric(SUBSCRIPTION_CACHE_METRICS.staleRejected);
+      await this.cache.delete(cacheKey);
+    }
+    recordReliabilityMetric(SUBSCRIPTION_CACHE_METRICS.miss);
 
-    const reading = await this.holdingReader.readHolding(input);
-    const graceMs = await this.graceMsFor(input);
-    const { view, changesAt } = this.buildStatusView(input, reading, graceMs);
+    const read = { cacheKey, keyId: input.keyId, stale: false };
+    this.inFlightReads.add(read);
+    let view: SubscriptionStatusView;
+    let changesAt: Date | null;
+    try {
+      const reading = await this.holdingReader.readHolding(input);
+      const graceMs = await this.graceMsFor(input);
+      ({ view, changesAt } = this.buildStatusView(input, reading, graceMs));
+    } finally {
+      this.inFlightReads.delete(read);
+    }
+
+    if (read.stale) {
+      // The holding changed while this read was in flight: answer the caller,
+      // but do not cache a value that may predate the change.
+      recordReliabilityMetric(SUBSCRIPTION_CACHE_METRICS.staleWriteSkipped);
+      return view;
+    }
 
     // Never serve a cached answer past the moment access changes (grace start or end).
     let ttlSeconds = this.cacheTtlSeconds;
@@ -183,15 +258,45 @@ export class SubscriptionStatusService implements ContractEventHandler {
     return view;
   }
 
-  /** Drops every cached status for one gated key. */
-  async invalidateKey(keyId: string): Promise<void> {
-    const keys = this.cacheKeysByKeyId.get(keyId);
-    if (!keys) return;
-    this.cacheKeysByKeyId.delete(keyId);
-    for (const key of [...keys]) {
-      this.keyIdByCacheKey.delete(key);
+  /**
+   * Evicts the cached statuses an invalidation covers and returns how many
+   * were dropped. Reads in flight for the same scope are marked stale first,
+   * so they cannot repopulate the cache with a pre-change value.
+   */
+  async invalidate(scope: SubscriptionInvalidationScope): Promise<number> {
+    for (const read of this.inFlightReads) {
+      if (
+        scope.kind === "all" ||
+        (scope.kind === "key" && read.keyId === scope.keyId) ||
+        (scope.kind === "wallet_key" && read.cacheKey === statusCacheKey(scope.wallet, scope.keyId))
+      ) {
+        read.stale = true;
+      }
+    }
+
+    let keys: string[];
+    if (scope.kind === "all") {
+      keys = [...this.keyIdByCacheKey.keys()];
+    } else if (scope.kind === "key") {
+      keys = [...(this.cacheKeysByKeyId.get(scope.keyId) ?? [])];
+    } else {
+      // Deleted even when this replica never cached it: a shared Redis entry
+      // written by another replica must go too.
+      keys = [statusCacheKey(scope.wallet, scope.keyId)];
+    }
+
+    for (const key of keys) {
+      this.forgetCacheKey(key);
       await this.cache.delete(key);
     }
+    recordReliabilityMetric(SUBSCRIPTION_CACHE_METRICS.invalidations);
+    recordReliabilityMetric(SUBSCRIPTION_CACHE_METRICS.invalidatedKeys, keys.length);
+    return keys.length;
+  }
+
+  /** Drops every cached status for one gated key. */
+  async invalidateKey(keyId: string): Promise<void> {
+    await this.invalidate({ kind: "key", keyId });
   }
 
   /**
@@ -207,31 +312,14 @@ export class SubscriptionStatusService implements ContractEventHandler {
       return;
     }
 
-    const keyId = readEventString(event, ["key_id", "keyId", "key_address", "keyAddress", "key"]);
-    if (keyId) {
-      await this.invalidateKey(keyId);
-      return;
-    }
-
-    // Without a key id the event cannot be scoped, so every cached reading has
-    // to go rather than leave a revoked access cached for the full TTL.
-    this.logger.warn("Holding change event without a key id; clearing all cached statuses", {
-      txHash: event.txHash,
-      topic: event.topic,
-    });
-    await this.invalidateAll();
+    await this.invalidate(holdingInvalidationScope(event, this.logger));
   }
 
   /** Drops every cached subscription status. */
   async invalidateAll(): Promise<void> {
-    for (const keys of this.cacheKeysByKeyId.values()) {
-      for (const key of keys) {
-        await this.cache.delete(key);
-      }
-    }
-    this.cacheKeysByKeyId.clear();
-    this.keyIdByCacheKey.clear();
+    await this.invalidate({ kind: "all" });
   }
+
 
   private async graceMsFor(input: { wallet: string; keyId: string }): Promise<number> {
     if (!this.gracePolicy) return 0;
@@ -331,6 +419,45 @@ export class SubscriptionStatusService implements ContractEventHandler {
     keys.delete(key);
     if (keys.size === 0) this.cacheKeysByKeyId.delete(keyId);
   }
+}
+
+export function statusCacheKey(wallet: string, keyId: string): string {
+  return `status:${wallet}:${keyId}`;
+}
+
+export const HOLDING_EVENT_WALLET_FIELDS = ["wallet", "holder", "owner", "account", "subscriber", "address"];
+export const HOLDING_EVENT_KEY_FIELDS = ["key_id", "keyId", "key_address", "keyAddress", "key"];
+
+/**
+ * Reads a named field from a holding event's map data. Positional (array)
+ * payloads are not trusted here: `readEventString` resolves every non-numeric
+ * name to index 0, which would read the same value as both wallet and key.
+ */
+export function readHoldingEventField(event: DecodedSorobanEvent, keys: string[]): string | null {
+  const data = event.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  return readEventString(event, keys);
+}
+
+/**
+ * The narrowest invalidation a holding-change event allows: the one wallet
+ * and key it names, every wallet of the key when only the key is known, and
+ * everything when the event cannot be scoped at all, rather than leave a
+ * revoked access cached for the full TTL.
+ */
+export function holdingInvalidationScope(
+  event: DecodedSorobanEvent,
+  logger: AppLogger = globalLogger
+): SubscriptionInvalidationScope {
+  const keyId = readHoldingEventField(event, HOLDING_EVENT_KEY_FIELDS);
+  const wallet = readHoldingEventField(event, HOLDING_EVENT_WALLET_FIELDS);
+  if (keyId && wallet) return { kind: "wallet_key", wallet, keyId };
+  if (keyId) return { kind: "key", keyId };
+  logger.warn("Holding change event without a key id; clearing all cached statuses", {
+    txHash: event.txHash,
+    topic: event.topic,
+  });
+  return { kind: "all" };
 }
 
 export function createSubscriptionStatusService(

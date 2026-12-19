@@ -50,7 +50,11 @@ import { createInvoiceMaturityWorker, SettlementEventBus } from "./workers/invoi
 import { createRatingsLeaderboardService } from "./services/ratings-leaderboard.service";
 import { createDividendCycleService } from "./services/dividend-cycle.service";
 import { createOnboardingService } from "./services/onboarding.service";
-import { createSubscriptionStatusService } from "./services/subscription-status.service";
+import {
+  createSubscriptionStatusService,
+  loadSubscriptionStatusCacheTtlSeconds,
+} from "./services/subscription-status.service";
+import { createSubscriptionHoldingProjection } from "./services/subscription-holding-projection.service";
 import { createSorobanSubscriptionReader } from "./services/stellar/soroban-subscription-reader";
 import { loadSubscriptionGracePolicy } from "./lib/subscription-grace-policy";
 import { createSubscriptionLifecycleService } from "./services/subscription-lifecycle.service";
@@ -314,6 +318,7 @@ export async function bootstrap(): Promise<{
           logger,
         }),
         logger,
+        cacheTtlSeconds: loadSubscriptionStatusCacheTtlSeconds(),
         gracePolicy: subscriptionGracePolicy,
         resolveSubscriptionType: async ({ wallet, keyId }) =>
           (
@@ -323,6 +328,17 @@ export async function bootstrap(): Promise<{
           )?.subscriptionType ?? null,
       })
     : undefined;
+
+  // Issue #895 — holding changes are projected into key_subscriptions and, once
+  // committed, evict the affected cached entitlements. Before this, the status
+  // service's own handler was never registered, so a sale stayed cached for
+  // the full TTL.
+  projections.eventBus.register(
+    createSubscriptionHoldingProjection(dataSource, {
+      statusService: subscriptionStatusService,
+      logger,
+    })
+  );
 
   // ---- Feature: Secondary Market ----
 
