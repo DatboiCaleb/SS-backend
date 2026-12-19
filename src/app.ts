@@ -36,6 +36,8 @@ import {
   type SuspensionLookup,
 } from "./middleware/suspended-wallet.middleware";
 import type { AdminUserService } from "./services/admin-user.service";
+import type { EventIndexerService } from "./services/stellar/event-indexer.service";
+import type { WorkerHealthRegistry } from "./observability/worker-health";
 import { createInvestorRouter } from "./routes/investor.routes";
 import type { InvestorSettlementHistoryService } from "./services/investor-settlement-history.service";
 import { createPortfolioRouter } from "./routes/portfolio.routes";
@@ -114,7 +116,7 @@ import type { YieldBoostService } from "./services/yield-boost.service";
 import type { SecondaryAuctionService } from "./services/secondary-auction.service";
 import type { InvestorAccreditationService } from "./services/investor-accreditation.service";
 
-import dataSource from "./config/database";
+import dataSource, { getPoolSnapshot } from "./config/database";
 import { getStellarNetworksConfig } from "./config/stellar-networks";
 import { getRedisClient } from "./config/redis";
 import packageInfo from "../package.json";
@@ -245,6 +247,10 @@ export interface AppDependencies {
   kycService?: KycService;
   invoiceSearchService?: InvoiceSearchService;
   adminUserService?: AdminUserService;
+  /** Optional: enables /api/v1/admin/indexer pause/resume controls (issue #1013). */
+  eventIndexer?: EventIndexerService;
+  /** Optional: enables /api/v1/admin/workers/health diagnostics (issue #1010). */
+  workerHealthRegistry?: WorkerHealthRegistry;
   /** Defaults to reading users.is_suspended from the app data source. */
   suspensionLookup?: SuspensionLookup;
   ratingsLeaderboardService?: RatingsLeaderboardService;
@@ -330,6 +336,8 @@ export function createApp({
   kycService,
   invoiceSearchService,
   adminUserService,
+  eventIndexer,
+  workerHealthRegistry,
   suspensionLookup,
   ratingsLeaderboardService,
   dividendCycleService,
@@ -575,6 +583,17 @@ export function createApp({
 
   if (metricsEnabled) {
     app.get("/metrics", (_req, res) => {
+      const poolSnapshot = getPoolSnapshot();
+      metricsRegistry.recordPoolSample(
+        poolSnapshot && {
+          activeCount: poolSnapshot.activeCount,
+          idleCount: poolSnapshot.idleCount,
+          waitingCount: poolSnapshot.waitingCount,
+          utilisation: poolSnapshot.utilisation,
+          max: poolSnapshot.max,
+          acquireFailures: poolSnapshot.acquireFailures,
+        },
+      );
       res.setHeader("Content-Type", getMetricsContentType());
       res.send(metricsRegistry.renderPrometheusMetrics());
     });
@@ -842,6 +861,8 @@ export function createApp({
         waitlistService,
         notificationDispatcher,
         maintenanceMode,
+        eventIndexer,
+        workerHealthRegistry,
         logger: appLogger,
       })
     );
