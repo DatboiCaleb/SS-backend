@@ -114,7 +114,7 @@ import type { YieldBoostService } from "./services/yield-boost.service";
 import type { SecondaryAuctionService } from "./services/secondary-auction.service";
 import type { InvestorAccreditationService } from "./services/investor-accreditation.service";
 
-import dataSource from "./config/database";
+import dataSource, { getPoolSnapshot } from "./config/database";
 import { getStellarNetworksConfig } from "./config/stellar-networks";
 import { getRedisClient } from "./config/redis";
 import packageInfo from "../package.json";
@@ -575,6 +575,17 @@ export function createApp({
 
   if (metricsEnabled) {
     app.get("/metrics", (_req, res) => {
+      const poolSnapshot = getPoolSnapshot();
+      metricsRegistry.recordPoolSample(
+        poolSnapshot && {
+          activeCount: poolSnapshot.activeCount,
+          idleCount: poolSnapshot.idleCount,
+          waitingCount: poolSnapshot.waitingCount,
+          utilisation: poolSnapshot.utilisation,
+          max: poolSnapshot.max,
+          acquireFailures: poolSnapshot.acquireFailures,
+        },
+      );
       res.setHeader("Content-Type", getMetricsContentType());
       res.send(metricsRegistry.renderPrometheusMetrics());
     });
