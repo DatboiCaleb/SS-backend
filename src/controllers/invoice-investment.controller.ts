@@ -46,6 +46,7 @@ export function createInvoiceInvestmentController(investmentService: InvestmentS
           walletAddress,
           amount,
           ledgerSequence,
+          kycStatus: user.kycStatus,
         });
 
         res.status(201).json({
