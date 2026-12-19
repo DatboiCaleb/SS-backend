@@ -52,6 +52,13 @@ import { createDividendCycleService } from "./services/dividend-cycle.service";
 import { createOnboardingService } from "./services/onboarding.service";
 import { createSubscriptionStatusService } from "./services/subscription-status.service";
 import { createSorobanSubscriptionReader } from "./services/stellar/soroban-subscription-reader";
+import { loadSubscriptionGracePolicy } from "./lib/subscription-grace-policy";
+import { createSubscriptionLifecycleService } from "./services/subscription-lifecycle.service";
+import {
+  loadSubscriptionGraceSweepIntervalMs,
+  scheduleSubscriptionGraceJob,
+} from "./workers/subscription-grace.worker";
+import { KeySubscription } from "./models/KeySubscription.model";
 import {
   createLockUpOnFundingEffect,
   createSecondaryMarketService,
@@ -289,6 +296,16 @@ export async function bootstrap(): Promise<{
   // on-chain key balance, so the status service reads through Soroban rather
   // than a projected table. Without a configured contract there is nothing to
   // read, so the route stays unmounted rather than failing every request.
+  // Issue #896 — grace periods per subscription type. Invalid or out-of-bounds
+  // configuration stops startup rather than granting the wrong amount of access.
+  const subscriptionGracePolicy = loadSubscriptionGracePolicy();
+  const subscriptionGraceSweepIntervalMs = loadSubscriptionGraceSweepIntervalMs();
+  const subscriptionLifecycle = createSubscriptionLifecycleService(dataSource, {
+    policy: subscriptionGracePolicy,
+    logger,
+  });
+  projections.eventBus.register(subscriptionLifecycle);
+
   const subscriptionStatusService = sorobanConfig.subscriptionContractId
     ? createSubscriptionStatusService({
         holdingReader: createSorobanSubscriptionReader({
@@ -297,6 +314,13 @@ export async function bootstrap(): Promise<{
           logger,
         }),
         logger,
+        gracePolicy: subscriptionGracePolicy,
+        resolveSubscriptionType: async ({ wallet, keyId }) =>
+          (
+            await dataSource
+              .getRepository(KeySubscription)
+              .findOne({ where: { wallet, keyId }, select: { id: true, subscriptionType: true } })
+          )?.subscriptionType ?? null,
       })
     : undefined;
 
@@ -380,6 +404,7 @@ export async function bootstrap(): Promise<{
     dividendReconciliationService,
     royaltyStatementsService: new RoyaltyStatementsService(dataSource),
     subscriptionStatusService,
+    subscriptionGracePolicy,
     onboardingService,
     swapService: projections.swapService,
     aclService: projections.aclService,
@@ -450,6 +475,13 @@ export async function bootstrap(): Promise<{
     logger
   );
 
+  // ---- Subscription grace lifecycle (issue #896): startup catch-up, then every minute ----
+  const subscriptionGraceScheduler = scheduleSubscriptionGraceJob(subscriptionLifecycle, {
+    intervalMs: subscriptionGraceSweepIntervalMs,
+    logger,
+    isMaintenanceMode,
+  });
+
   // ---- Start settlement worker cron (hourly) ----
   settlementWorker.start("0 * * * *");
 
@@ -510,6 +542,7 @@ export async function bootstrap(): Promise<{
     void maturityWorker.stop();
     snapshotScheduler.stop();
     subscriptionExpiryScheduler.stop();
+    subscriptionGraceScheduler.stop();
     listingExpirySweep.stop();
     settlementWorker.stop();
     if (pendingStellarConfirmationWorker) {

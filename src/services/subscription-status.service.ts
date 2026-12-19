@@ -1,6 +1,11 @@
 import Decimal from "decimal.js";
 
 import { TtlCache } from "../lib/ttl-cache";
+import {
+  evaluateSubscriptionState,
+  type SubscriptionGracePolicy,
+  type SubscriptionState,
+} from "../lib/subscription-grace-policy";
 import { logger as globalLogger } from "../observability/logger";
 import type { AppLogger } from "../observability/logger";
 import type { DecodedSorobanEvent } from "../types/soroban.types";
@@ -49,10 +54,20 @@ export interface SubscriptionHoldingReader {
   readHolding(input: { wallet: string; keyId: string }): Promise<KeyHoldingReading>;
 }
 
+/**
+ * Access state shown to clients (issue #896). `active`, `grace` and
+ * `expired` follow the shared grace policy; `insufficient_holding` means the
+ * wallet holds less than the minimum, which no grace period covers.
+ */
+export type SubscriptionAccessState = SubscriptionState | "insufficient_holding";
+
 export interface SubscriptionStatusView {
   wallet: string;
   keyId: string;
   subscribed: boolean;
+  state: SubscriptionAccessState;
+  /** When grace ends (or ended); null unless the subscription has lapsed. */
+  graceEndsAt: string | null;
   balance: string;
   minBalance: string;
   expiryLedger: number | null;
@@ -68,6 +83,10 @@ export interface SubscriptionStatusServiceDependencies {
   ledgersPerDay?: number;
   now?: () => Date;
   logger?: AppLogger;
+  /** Issue #896 — grace after a ledger expiry; without one, access ends at expiry. */
+  gracePolicy?: SubscriptionGracePolicy;
+  /** Subscription type of a wallet/key pair, selecting its grace period. */
+  resolveSubscriptionType?: (input: { wallet: string; keyId: string }) => Promise<string | null>;
 }
 
 /** Size of the invalidation index (issue #774), exposed for observability. */
@@ -94,6 +113,8 @@ export class SubscriptionStatusService implements ContractEventHandler {
   private readonly ledgersPerDay: number;
   private readonly now: () => Date;
   private readonly logger: AppLogger;
+  private readonly gracePolicy?: SubscriptionGracePolicy;
+  private readonly resolveSubscriptionType?: SubscriptionStatusServiceDependencies["resolveSubscriptionType"];
   /** Cache keys written per gated key, so an event evicts only that key. */
   private readonly cacheKeysByKeyId = new Map<string, Set<string>>();
   /** Reverse of the index, so an evicted cache key can reclaim its bookkeeping. */
@@ -106,8 +127,12 @@ export class SubscriptionStatusService implements ContractEventHandler {
     ledgersPerDay = LEDGERS_PER_DAY,
     now = () => new Date(),
     logger = globalLogger,
+    gracePolicy,
+    resolveSubscriptionType,
   }: SubscriptionStatusServiceDependencies) {
     this.holdingReader = holdingReader;
+    this.gracePolicy = gracePolicy;
+    this.resolveSubscriptionType = resolveSubscriptionType;
     this.cacheTtlSeconds = cacheTtlSeconds;
     this.ledgersPerDay = ledgersPerDay > 0 ? ledgersPerDay : LEDGERS_PER_DAY;
     this.now = now;
@@ -144,9 +169,16 @@ export class SubscriptionStatusService implements ContractEventHandler {
     if (cached) return cached;
 
     const reading = await this.holdingReader.readHolding(input);
-    const view = this.buildStatusView(input, reading);
+    const graceMs = await this.graceMsFor(input);
+    const { view, changesAt } = this.buildStatusView(input, reading, graceMs);
 
-    await this.cache.set(cacheKey, view, this.cacheTtlSeconds);
+    // Never serve a cached answer past the moment access changes (grace start or end).
+    let ttlSeconds = this.cacheTtlSeconds;
+    if (changesAt) {
+      const secondsLeft = Math.ceil((changesAt.getTime() - this.now().getTime()) / 1000);
+      ttlSeconds = Math.max(1, Math.min(ttlSeconds, secondsLeft));
+    }
+    await this.cache.set(cacheKey, view, ttlSeconds);
     this.rememberCacheKey(input.keyId, cacheKey);
     return view;
   }
@@ -201,10 +233,27 @@ export class SubscriptionStatusService implements ContractEventHandler {
     this.keyIdByCacheKey.clear();
   }
 
+  private async graceMsFor(input: { wallet: string; keyId: string }): Promise<number> {
+    if (!this.gracePolicy) return 0;
+    let type: string | null = null;
+    if (this.resolveSubscriptionType) {
+      try {
+        type = await this.resolveSubscriptionType(input);
+      } catch (error) {
+        this.logger.warn("Could not resolve subscription type; using the default grace period", {
+          keyId: input.keyId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return this.gracePolicy.graceMsFor(type);
+  }
+
   private buildStatusView(
     input: { wallet: string; keyId: string },
-    reading: KeyHoldingReading
-  ): SubscriptionStatusView {
+    reading: KeyHoldingReading,
+    graceMs: number
+  ): { view: SubscriptionStatusView; changesAt: Date | null } {
     const balance = this.toDecimal(reading.balance);
     const minBalance = this.toDecimal(reading.minBalance);
     const holdsMinimum = balance.gte(minBalance);
@@ -215,9 +264,19 @@ export class SubscriptionStatusService implements ContractEventHandler {
     const ledger = Number.isFinite(reading.ledger) ? reading.ledger : 0;
 
     // Holding the minimum is necessary but not sufficient: an access that has
-    // already lapsed must read as unsubscribed even if the balance is intact.
-    const expired = expiryLedger !== null && expiryLedger <= ledger;
-    const subscribed = holdsMinimum && !expired;
+    // lapsed reads as unsubscribed once its grace period (issue #896) is over.
+    // The ledger distance is turned into time so the shared state rule applies.
+    const now = this.now();
+    const msPerLedger = (24 * 60 * 60 * 1000) / this.ledgersPerDay;
+    const expiresAt =
+      expiryLedger === null
+        ? null
+        : new Date(now.getTime() + (expiryLedger - ledger) * msPerLedger);
+    const evaluation = evaluateSubscriptionState({ expiresAt, now, graceMs });
+    const subscribed = holdsMinimum && evaluation.accessGranted;
+    const state: SubscriptionAccessState = holdsMinimum ? evaluation.state : "insufficient_holding";
+    const changesAt =
+      evaluation.state === "active" ? expiresAt : evaluation.state === "grace" ? evaluation.graceEndsAt : null;
 
     const daysRemaining =
       subscribed && expiryLedger !== null && expiryLedger > ledger
@@ -225,15 +284,21 @@ export class SubscriptionStatusService implements ContractEventHandler {
         : 0;
 
     return {
-      wallet: input.wallet,
-      keyId: input.keyId,
-      subscribed,
-      balance: balance.toFixed(0),
-      minBalance: minBalance.toFixed(0),
-      expiryLedger,
-      daysRemaining,
-      ledger,
-      checkedAt: this.now().toISOString(),
+      view: {
+        wallet: input.wallet,
+        keyId: input.keyId,
+        subscribed,
+        state,
+        graceEndsAt:
+          holdsMinimum && evaluation.graceEndsAt ? evaluation.graceEndsAt.toISOString() : null,
+        balance: balance.toFixed(0),
+        minBalance: minBalance.toFixed(0),
+        expiryLedger,
+        daysRemaining,
+        ledger,
+        checkedAt: now.toISOString(),
+      },
+      changesAt,
     };
   }
 

@@ -50,6 +50,7 @@ import type { DividendCycleService } from "./services/dividend-cycle.service";
 import type { DividendDistributionService } from "./services/dividend-distribution.service";
 import type { RoyaltyEarningsService } from "./services/royalty-earnings.service";
 import type { SubscriptionStatusService } from "./services/subscription-status.service";
+import type { SubscriptionGracePolicy } from "./lib/subscription-grace-policy";
 import type { OnboardingService } from "./services/onboarding.service";
 import type { AtomicSwapService } from "./services/atomic-swap.service";
 import type { AclService } from "./services/acl.service";
@@ -254,6 +255,8 @@ export interface AppDependencies {
   dividendReconciliationService?: DividendReconciliationService;
   royaltyStatementsService?: RoyaltyStatementsService;
   subscriptionStatusService?: SubscriptionStatusService;
+  /** Issue #896 — subscription grace-period policy, published read-only. */
+  subscriptionGracePolicy?: SubscriptionGracePolicy;
   onboardingService?: OnboardingService;
   swapService?: AtomicSwapService;
   aclService?: AclService;
@@ -336,6 +339,7 @@ export function createApp({
   dividendReconciliationService,
   royaltyStatementsService,
   subscriptionStatusService,
+  subscriptionGracePolicy,
   onboardingService,
   swapService,
   aclService,
@@ -782,8 +786,11 @@ export function createApp({
 
   // ---- Subscriptions: gated-content access check (issue #539) ----
   // Public read: a content gate has to answer before the visitor is known.
-  if (subscriptionStatusService) {
-    app.use("/api/v1/subscriptions", createSubscriptionsRouter({ subscriptionStatusService }));
+  if (subscriptionStatusService || subscriptionGracePolicy) {
+    app.use(
+      "/api/v1/subscriptions",
+      createSubscriptionsRouter({ subscriptionStatusService, gracePolicy: subscriptionGracePolicy })
+    );
   }
 
   // ---- Onboarding: tour completion state (issue #540) ----

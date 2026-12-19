@@ -965,7 +965,17 @@
           },
           "subscribed": {
             "type": "boolean",
-            "description": "True when the balance meets the minimum and has not expired."
+            "description": "True when the balance meets the minimum and the subscription is active or in its grace period."
+          },
+          "state": {
+            "type": "string",
+            "enum": ["active", "grace", "expired", "insufficient_holding"],
+            "description": "Access state (issue #896). 'grace' keeps access for the configured grace period after the subscription lapses; 'expired' is terminal until renewal; 'insufficient_holding' means the balance is below the minimum, which no grace period covers."
+          },
+          "graceEndsAt": {
+            "type": "string",
+            "nullable": true,
+            "description": "RFC 3339 time grace ends (or ended); null unless the subscription has lapsed."
           },
           "balance": {
             "type": "string",
@@ -1000,12 +1010,43 @@
           "wallet",
           "keyId",
           "subscribed",
+          "state",
+          "graceEndsAt",
           "balance",
           "minBalance",
           "daysRemaining",
           "ledger",
           "checkedAt"
         ]
+      },
+      "SubscriptionGracePolicy": {
+        "type": "object",
+        "properties": {
+          "states": {
+            "type": "array",
+            "items": { "type": "string", "enum": ["active", "grace", "expired"] }
+          },
+          "defaultType": {
+            "type": "string",
+            "description": "Type used for subscriptions without a configured type."
+          },
+          "defaultGraceHours": { "type": "number", "minimum": 0 },
+          "graceHoursByType": {
+            "type": "object",
+            "additionalProperties": { "type": "number", "minimum": 0 },
+            "description": "Grace period in hours per subscription type."
+          },
+          "bounds": {
+            "type": "object",
+            "properties": {
+              "minGraceHours": { "type": "number" },
+              "maxGraceHours": { "type": "number" },
+              "absoluteMaxGraceHours": { "type": "number" }
+            },
+            "required": ["minGraceHours", "maxGraceHours", "absoluteMaxGraceHours"]
+          }
+        },
+        "required": ["states", "defaultType", "defaultGraceHours", "graceHoursByType", "bounds"]
       },
       "OnboardingStatus": {
         "type": "object",
@@ -2612,7 +2653,7 @@
     "/api/v1/subscriptions/status": {
       "get": {
         "summary": "Gated-content subscription status",
-        "description": "Whether a wallet holds the minimum key balance required to access gated content, with the expiry ledger and whole days remaining. Public by design: a content gate has to answer before the visitor is known to the platform, and the response only reflects public on-chain holdings. Cached for 30 seconds and evicted when a holding-change event is observed.",
+        "description": "Whether a wallet holds the minimum key balance required to access gated content, with the expiry ledger, whole days remaining and the access state (active, grace, expired or insufficient_holding; see /subscriptions/grace-policy). Public by design: a content gate has to answer before the visitor is known to the platform, and the response only reflects public on-chain holdings. Cached for 30 seconds and evicted when a holding-change event is observed.",
         "parameters": [
           {
             "name": "wallet",
@@ -2660,6 +2701,29 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/subscriptions/grace-policy": {
+      "get": {
+        "summary": "Subscription grace-period policy",
+        "description": "Grace period per subscription type and its configured bounds (issue #896). A lapsed subscription keeps access for its type's grace period, then expires; renewal during grace cancels the expiration.",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": { "type": "boolean" },
+                    "data": { "$ref": "#/components/schemas/SubscriptionGracePolicy" }
+                  },
+                  "required": ["success", "data"]
                 }
               }
             }
