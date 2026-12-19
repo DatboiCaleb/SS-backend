@@ -57,8 +57,8 @@ export function startPoolMonitor(
 }
 
 const baseConfig = {
-  synchronize: isDevelopment,
-  logging: process.env.NODE_ENV === "development",
+  synchronize: false,
+  logging: isDevelopment,
   logger: "advanced-console" as const,
   entities: [entitiesPath],
   subscribers: [EnumValidationSubscriber],
@@ -73,25 +73,19 @@ const baseConfig = {
   migrationsRun: false,
 };
 
-export const dataSource = isDevelopment
-  ? new DataSource({
-      ...baseConfig,
-      type: "sqlite",
-      database: "dev.db",
-    })
-  : new DataSource({
-      ...baseConfig,
-      type: "postgres",
-      url: process.env.DATABASE_URL,
-      extra: {
-        max: POOL_MAX,
-        idleTimeoutMillis: 30000,
-        connectionTimeoutMillis: 2000,
-      },
-    });
+export const dataSource = new DataSource({
+  ...baseConfig,
+  type: "postgres",
+  url: process.env.DATABASE_URL,
+  extra: {
+    max: POOL_MAX,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 2000,
+  },
+});
 
-// Start pool monitor for production (postgres) connections
-if (!isDevelopment) {
+// Start pool monitor for postgres connections
+if (process.env.NODE_ENV !== "test") {
   startPoolMonitor(() => {
     try {
       // TypeORM exposes the underlying pg pool via driver.master/slave

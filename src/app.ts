@@ -11,6 +11,8 @@ import { applyRateLimiters } from "./middleware/rate-limit.middleware";
 import { createRequestObservabilityMiddleware } from "./middleware/request-observability.middleware";
 import { sanitizeInputMiddleware } from "./middleware/sanitize-input.middleware";
 import { createMaintenanceModeMiddleware } from "./middleware/maintenance-mode.middleware";
+import { MaintenanceModeService } from "./services/maintenance-mode.service";
+import { createDownloadsRouter } from "./routes/downloads.routes";
 
 import { logger, type AppLogger } from "./observability/logger";
 import { getMetricsContentType, MetricsRegistry } from "./observability/metrics";
@@ -48,6 +50,7 @@ import type { DividendCycleService } from "./services/dividend-cycle.service";
 import type { DividendDistributionService } from "./services/dividend-distribution.service";
 import type { RoyaltyEarningsService } from "./services/royalty-earnings.service";
 import type { SubscriptionStatusService } from "./services/subscription-status.service";
+import type { SubscriptionGracePolicy } from "./lib/subscription-grace-policy";
 import type { OnboardingService } from "./services/onboarding.service";
 import type { AtomicSwapService } from "./services/atomic-swap.service";
 import type { AclService } from "./services/acl.service";
@@ -252,6 +255,8 @@ export interface AppDependencies {
   dividendReconciliationService?: DividendReconciliationService;
   royaltyStatementsService?: RoyaltyStatementsService;
   subscriptionStatusService?: SubscriptionStatusService;
+  /** Issue #896 — subscription grace-period policy, published read-only. */
+  subscriptionGracePolicy?: SubscriptionGracePolicy;
   onboardingService?: OnboardingService;
   swapService?: AtomicSwapService;
   aclService?: AclService;
@@ -294,6 +299,7 @@ export interface AppDependencies {
   metricsRegistry?: MetricsRegistry;
   readinessChecks?: ReadinessChecks;
   config?: import("./config/env").AppConfig;
+  maintenanceMode?: MaintenanceModeService;
   /** Optional: enables waitlist management endpoints (issue #599) */
   waitlistService?: WaitlistService;
 
@@ -333,6 +339,7 @@ export function createApp({
   dividendReconciliationService,
   royaltyStatementsService,
   subscriptionStatusService,
+  subscriptionGracePolicy,
   onboardingService,
   swapService,
   aclService,
@@ -374,6 +381,8 @@ export function createApp({
   http,
 }: AppDependencies) {
   const app = express();
+  const maintenanceMode =
+    configuredMaintenanceMode ?? new MaintenanceModeService(config?.maintenance);
   setSettlementMetricsRegistry(metricsRegistry);
   setReliabilityMetricsRegistry(metricsRegistry);
 
@@ -527,12 +536,24 @@ export function createApp({
       }),
     ]);
     const dependencies = { database, redis, migrations, stellarConfig };
-    const ready = Object.values(dependencies).every((dependency) => dependency.status === "ok");
+    const maintenanceEnabled = maintenanceMode.isEnabled();
+    const ready =
+      !maintenanceEnabled &&
+      Object.values(dependencies).every((dependency) => dependency.status === "ok");
 
     res.status(ready ? 200 : 503).json({
       success: ready,
       data: {
-        status: ready ? "ready" : "not_ready",
+        status: maintenanceEnabled ? "maintenance" : ready ? "ready" : "not_ready",
+        ...(maintenanceEnabled
+          ? {
+              mode: "maintenance",
+              maintenanceMode: {
+                enabled: true,
+                message: maintenanceMode.getStatus().message,
+              },
+            }
+          : {}),
         dependencies,
       },
     });
@@ -765,8 +786,11 @@ export function createApp({
 
   // ---- Subscriptions: gated-content access check (issue #539) ----
   // Public read: a content gate has to answer before the visitor is known.
-  if (subscriptionStatusService) {
-    app.use("/api/v1/subscriptions", createSubscriptionsRouter({ subscriptionStatusService }));
+  if (subscriptionStatusService || subscriptionGracePolicy) {
+    app.use(
+      "/api/v1/subscriptions",
+      createSubscriptionsRouter({ subscriptionStatusService, gracePolicy: subscriptionGracePolicy })
+    );
   }
 
   // ---- Onboarding: tour completion state (issue #540) ----
@@ -817,6 +841,8 @@ export function createApp({
         feeScheduleService,
         waitlistService,
         notificationDispatcher,
+        maintenanceMode,
+        logger: appLogger,
       })
     );
   }
