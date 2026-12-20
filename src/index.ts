@@ -97,6 +97,12 @@ import { InvoiceUploadService } from "./services/invoice-upload.service";
 import { createInvoiceDocumentService } from "./services/invoice-document.service";
 import { createDocumentExportService } from "./services/document-export.service";
 import { PendingStellarConfirmationWorker } from "./workers/reconcile-pending-stellar-state.worker";
+import {
+  FileHorizonCursorCheckpointStore,
+  HorizonCursorHealthGuard,
+} from "./services/stellar/horizon-cursor-health.service";
+import { InvoiceFraudReportService } from "./services/invoice-fraud-report.service";
+import { CreatorRevenueAnomalyService } from "./services/creator-revenue-anomaly.service";
 
 export async function bootstrap(): Promise<{
   server: Server;
@@ -110,6 +116,15 @@ export async function bootstrap(): Promise<{
 
   const metricsRegistry = new MetricsRegistry();
   const workerHealthRegistry = new WorkerHealthRegistry();
+  const horizonCursorHealth = new HorizonCursorHealthGuard({
+    store: new FileHorizonCursorCheckpointStore(
+      path.resolve(process.cwd(), ".data", "horizon-cursor-checkpoints.json")
+    ),
+    logger,
+    lagAlertThresholdLedgers: config.sorobanIndexer.lagAlertThresholdLedgers,
+  });
+  const fraudReportService = new InvoiceFraudReportService();
+  const revenueAnomalyService = new CreatorRevenueAnomalyService();
 
   const authService = createAuthService(dataSource, config, logger, metricsRegistry);
   const notificationService = createNotificationService(dataSource);
@@ -118,8 +133,7 @@ export async function bootstrap(): Promise<{
     dataSource,
     ipfsService,
     tempDir: path.resolve(
-      process.env.DOCUMENT_EXPORT_SHARED_DIR ??
-        path.join(process.cwd(), "tmp", "document-exports"),
+      process.env.DOCUMENT_EXPORT_SHARED_DIR ?? path.join(process.cwd(), "tmp", "document-exports")
     ),
     signingSecret: config.jwt.secret,
     urlTtlMinutes: 60,
@@ -127,7 +141,7 @@ export async function bootstrap(): Promise<{
     logger,
   });
   const documentExportCleanup = documentExportService.startCleanupSchedule(
-    parsePositiveIntegerEnv("DOCUMENT_EXPORT_CLEANUP_INTERVAL_MS", 60 * 60 * 1000),
+    parsePositiveIntegerEnv("DOCUMENT_EXPORT_CLEANUP_INTERVAL_MS", 60 * 60 * 1000)
   );
   setImmediate(() => void documentExportService.drainQueue());
   // One state machine shared by every service that changes invoice status,
@@ -382,9 +396,13 @@ export async function bootstrap(): Promise<{
   const depthSweep = setInterval(async () => {
     if (sweepingDepth) return;
     sweepingDepth = true;
-    try { await secondaryDepthService.sweep(); }
-    catch (error) { logger.error("Secondary depth sweep failed", { error }); }
-    finally { sweepingDepth = false; }
+    try {
+      await secondaryDepthService.sweep();
+    } catch (error) {
+      logger.error("Secondary depth sweep failed", { error });
+    } finally {
+      sweepingDepth = false;
+    }
   }, DEPTH_SWEEP_INTERVAL_MS);
   depthSweep.unref();
   const secondaryMarketService = createSecondaryMarketService(dataSource, notificationService, {
@@ -500,6 +518,9 @@ export async function bootstrap(): Promise<{
     logger,
     metricsEnabled: config.observability.metricsEnabled,
     workerHealthRegistry,
+    horizonCursorHealth,
+    fraudReportService,
+    revenueAnomalyService,
   });
 
   const server = app.listen(config.port, () => {
