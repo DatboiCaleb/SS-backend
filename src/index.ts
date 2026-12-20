@@ -14,6 +14,7 @@ import { ensureDatabaseReady } from "./config/migration-startup";
 import { getConfig } from "./config/env";
 import { logger } from "./observability/logger";
 import { MetricsRegistry } from "./observability/metrics";
+import { WorkerHealthRegistry } from "./observability/worker-health";
 
 import { createAuthService } from "./services/auth.service";
 import {
@@ -31,6 +32,7 @@ import {
   unlessDispatched,
 } from "./lib/notification-dispatcher";
 import { createNotificationJobStore } from "./services/notification-job-store.service";
+import { scheduleNotificationQueueMetricsJob } from "./workers/queue-metrics-reporter.worker";
 import { createInvestmentNotifier, createInvestorDirectory } from "./lib/invoice-notifications";
 import { Invoice } from "./models/Invoice.model";
 import { createIPFSService } from "./services/ipfs.service";
@@ -95,6 +97,12 @@ import { InvoiceUploadService } from "./services/invoice-upload.service";
 import { createInvoiceDocumentService } from "./services/invoice-document.service";
 import { createDocumentExportService } from "./services/document-export.service";
 import { PendingStellarConfirmationWorker } from "./workers/reconcile-pending-stellar-state.worker";
+import {
+  FileHorizonCursorCheckpointStore,
+  HorizonCursorHealthGuard,
+} from "./services/stellar/horizon-cursor-health.service";
+import { InvoiceFraudReportService } from "./services/invoice-fraud-report.service";
+import { CreatorRevenueAnomalyService } from "./services/creator-revenue-anomaly.service";
 
 export async function bootstrap(): Promise<{
   server: Server;
@@ -107,6 +115,16 @@ export async function bootstrap(): Promise<{
   await ensureDatabaseReady(dataSource);
 
   const metricsRegistry = new MetricsRegistry();
+  const workerHealthRegistry = new WorkerHealthRegistry();
+  const horizonCursorHealth = new HorizonCursorHealthGuard({
+    store: new FileHorizonCursorCheckpointStore(
+      path.resolve(process.cwd(), ".data", "horizon-cursor-checkpoints.json")
+    ),
+    logger,
+    lagAlertThresholdLedgers: config.sorobanIndexer.lagAlertThresholdLedgers,
+  });
+  const fraudReportService = new InvoiceFraudReportService();
+  const revenueAnomalyService = new CreatorRevenueAnomalyService();
 
   const authService = createAuthService(dataSource, config, logger, metricsRegistry);
   const notificationService = createNotificationService(dataSource);
@@ -115,8 +133,7 @@ export async function bootstrap(): Promise<{
     dataSource,
     ipfsService,
     tempDir: path.resolve(
-      process.env.DOCUMENT_EXPORT_SHARED_DIR ??
-        path.join(process.cwd(), "tmp", "document-exports"),
+      process.env.DOCUMENT_EXPORT_SHARED_DIR ?? path.join(process.cwd(), "tmp", "document-exports")
     ),
     signingSecret: config.jwt.secret,
     urlTtlMinutes: 60,
@@ -124,20 +141,27 @@ export async function bootstrap(): Promise<{
     logger,
   });
   const documentExportCleanup = documentExportService.startCleanupSchedule(
-    parsePositiveIntegerEnv("DOCUMENT_EXPORT_CLEANUP_INTERVAL_MS", 60 * 60 * 1000),
+    parsePositiveIntegerEnv("DOCUMENT_EXPORT_CLEANUP_INTERVAL_MS", 60 * 60 * 1000)
   );
   setImmediate(() => void documentExportService.drainQueue());
   // One state machine shared by every service that changes invoice status,
   // so transitions are validated, recorded and notified the same way.
   // Funded, settled, rejected and approved events fan out through the queued
   // dispatcher; the seller effect still covers every other status change.
+  const notificationJobStore = createNotificationJobStore(dataSource);
   const notificationDispatcher = new NotificationDispatcher({
     store: createDedupedNotificationStore(dataSource),
     investors: createInvestorDirectory(dataSource),
     // #772: jobs, retry state and dead letters survive a process restart.
-    jobs: createNotificationJobStore(dataSource),
+    jobs: notificationJobStore,
     logger,
   });
+  // #1011: queue depth and oldest-pending age for the notification job store.
+  const queueMetricsReporter = scheduleNotificationQueueMetricsJob(
+    notificationJobStore,
+    metricsRegistry,
+    { logger, workerHealth: workerHealthRegistry }
+  );
   // Resume jobs persisted by a previous process (including retries that were
   // scheduled before it stopped) without delaying HTTP startup.
   void notificationDispatcher.recover().catch((error) => {
@@ -372,9 +396,13 @@ export async function bootstrap(): Promise<{
   const depthSweep = setInterval(async () => {
     if (sweepingDepth) return;
     sweepingDepth = true;
-    try { await secondaryDepthService.sweep(); }
-    catch (error) { logger.error("Secondary depth sweep failed", { error }); }
-    finally { sweepingDepth = false; }
+    try {
+      await secondaryDepthService.sweep();
+    } catch (error) {
+      logger.error("Secondary depth sweep failed", { error });
+    } finally {
+      sweepingDepth = false;
+    }
   }, DEPTH_SWEEP_INTERVAL_MS);
   depthSweep.unref();
   const secondaryMarketService = createSecondaryMarketService(dataSource, notificationService, {
@@ -399,6 +427,41 @@ export async function bootstrap(): Promise<{
 
   // ---- Feature: Investor settlement history (issue #782) ----
   const settlementHistoryService = createInvestorSettlementHistoryService(dataSource);
+
+  // All deployed Soroban contracts whose events feed the indexer. The
+  // read-model projections (creator key, ACL, curve migration, atomic swap,
+  // royalty, dividend) dispatch by event topic rather than contract id, so
+  // their events are only ever seen if the contract that emits them is
+  // actually polled here.
+  const sorobanEventContractIds = Array.from(
+    new Set(
+      [
+        config.sorobanEscrow.contractId,
+        sorobanConfig.escrowContractId,
+        sorobanConfig.paymentDistributorContractId,
+        sorobanConfig.subscriptionContractId,
+        sorobanConfig.tokenContractId,
+      ].filter((id): id is string => Boolean(id))
+    )
+  );
+
+  const eventIndexer =
+    config.sorobanIndexer.enabled &&
+    sorobanEventContractIds.length > 0 &&
+    config.sorobanEscrow.rpcUrl
+      ? new EventIndexerService({
+          contractIds: sorobanEventContractIds,
+          network: config.stellar.network,
+          rpcUrl: config.sorobanEscrow.rpcUrl,
+          dataSource,
+          logger,
+          lagAlertThresholdLedgers: config.sorobanIndexer.lagAlertThresholdLedgers,
+          eventBus: projections.eventBus,
+          settlementService,
+          workerHealth: workerHealthRegistry,
+          workerHealthName: "soroban-event-indexer",
+        })
+      : undefined;
 
   const app = createApp({
     authService,
@@ -451,8 +514,13 @@ export async function bootstrap(): Promise<{
     documentExportService,
     config,
     maintenanceMode,
+    eventIndexer,
     logger,
     metricsEnabled: config.observability.metricsEnabled,
+    workerHealthRegistry,
+    horizonCursorHealth,
+    fraudReportService,
+    revenueAnomalyService,
   });
 
   const server = app.listen(config.port, () => {
@@ -502,39 +570,6 @@ export async function bootstrap(): Promise<{
   // ---- Start settlement worker cron (hourly) ----
   settlementWorker.start("0 * * * *");
 
-  // All deployed Soroban contracts whose events feed the indexer. The
-  // read-model projections (creator key, ACL, curve migration, atomic swap,
-  // royalty, dividend) dispatch by event topic rather than contract id, so
-  // their events are only ever seen if the contract that emits them is
-  // actually polled here.
-  const sorobanEventContractIds = Array.from(
-    new Set(
-      [
-        config.sorobanEscrow.contractId,
-        sorobanConfig.escrowContractId,
-        sorobanConfig.paymentDistributorContractId,
-        sorobanConfig.subscriptionContractId,
-        sorobanConfig.tokenContractId,
-      ].filter((id): id is string => Boolean(id))
-    )
-  );
-
-  const eventIndexer =
-    config.sorobanIndexer.enabled &&
-    sorobanEventContractIds.length > 0 &&
-    config.sorobanEscrow.rpcUrl
-      ? new EventIndexerService({
-          contractIds: sorobanEventContractIds,
-          network: config.stellar.network,
-          rpcUrl: config.sorobanEscrow.rpcUrl,
-          dataSource,
-          logger,
-          lagAlertThresholdLedgers: config.sorobanIndexer.lagAlertThresholdLedgers,
-          eventBus: projections.eventBus,
-          settlementService,
-        })
-      : undefined;
-
   if (eventIndexer) {
     eventIndexer.start(config.sorobanIndexer.intervalMs);
   }
@@ -558,6 +593,7 @@ export async function bootstrap(): Promise<{
     }
     void maturityWorker.stop();
     snapshotScheduler.stop();
+    queueMetricsReporter.stop();
     subscriptionExpiryScheduler.stop();
     subscriptionGraceScheduler.stop();
     listingExpirySweep.stop();
