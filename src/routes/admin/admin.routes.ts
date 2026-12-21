@@ -39,6 +39,10 @@ import {
   createPoolRebalancePlanService,
   type PoolRebalanceExecutor,
 } from "@/services/pool-rebalance-plan.service";
+import {
+  createPoolRebalanceIntentService,
+  type PoolTransferExecutor,
+} from "@/services/pool-rebalance-intent.service";
 import { AppError, PublicAppError } from "@/utils/http-error";
 import { ServiceError } from "@/utils/service-error";
 import { logger } from "@/observability/logger";
@@ -86,6 +90,8 @@ export interface AdminRouterDependencies {
   logger?: typeof logger;
   /** Optional: submits approved pool rebalances (issue #900). Without it, execute returns 503. */
   poolRebalanceExecutor?: PoolRebalanceExecutor;
+  /** Optional: executes individual pool transfers for atomic intents (issue #901). */
+  poolTransferExecutor?: PoolTransferExecutor;
   /** Optional: enables /indexer pause/resume controls (issue #1013). */
   eventIndexer?: EventIndexerService;
   /** Optional: enables /workers/health diagnostics (issue #1010). */
@@ -158,6 +164,7 @@ export function createAdminRouter({
   maintenanceMode,
   logger: appLogger = logger,
   poolRebalanceExecutor,
+  poolTransferExecutor,
   eventIndexer,
   workerHealthRegistry,
   horizonCursorHealth,
@@ -421,13 +428,22 @@ export function createAdminRouter({
   );
 
   // ---- Pool rebalance dry-run and snapshot-bound execution (issue #900) ----
+  // Intent/compensation visibility added in issue #901.
   router.use(
     "/pools",
-    lazyRouter(() =>
-      createAdminPoolRebalancesRouter(
-        createPoolRebalancePlanService(dataSource, { executor: poolRebalanceExecutor })
-      )
-    )
+    lazyRouter(() => {
+      const intentService = poolTransferExecutor
+        ? createPoolRebalanceIntentService({
+            dataSource,
+            executor: poolTransferExecutor,
+            logger: appLogger,
+          })
+        : undefined;
+      return createAdminPoolRebalancesRouter(
+        createPoolRebalancePlanService(dataSource, { executor: poolRebalanceExecutor }),
+        intentService
+      );
+    })
   );
 
   if (adminSettlementService) {
