@@ -31,6 +31,7 @@ describe("BulkPayoutWizard (Enterprise Bulk Affiliate Payout Distribution)", () 
     }> = {}
   ) {
     const rpc = createMockRpc(overrides.rpcStatus ?? "SUCCESS");
+    const _rpc = createMockRpc(overrides.rpcStatus ?? "SUCCESS");
     return new BulkPayoutWizard({
       contractId,
       rpcUrl,
@@ -195,7 +196,7 @@ describe("BulkPayoutWizard (Enterprise Bulk Affiliate Payout Distribution)", () 
       const wizard = createWizard({ chunkSize: 50 });
       const payouts = createAffiliatePayouts(5, 1000n);
       const totalAmount = payouts.reduce((sum, p) => sum + p.amountStroops, 0n);
-      const expectedFee = (totalAmount * BigInt(feeBps)) / 10_000n;
+      const _expectedFee = (totalAmount * BigInt(feeBps)) / 10_000n;
 
       const result = await wizard.executeBulkPayout("INV-104", payouts);
 

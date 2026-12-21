@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import { DataSource, EntityManager } from "typeorm";
+import { DataSource, EntityManager as _EntityManager } from "typeorm";
 import { Decimal } from "decimal.js";
 import { InvestmentService } from "../../src/services/investment.service";
 import { Invoice } from "../../src/models/Invoice.model";

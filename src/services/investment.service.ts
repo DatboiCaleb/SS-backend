@@ -1195,6 +1195,7 @@ export class InvestmentService {
               share_percent: sharePercent,
               committed_at: savedInvestment.createdAt?.toISOString() ?? new Date().toISOString(),
             });
+
             let fundedTransition: InvoiceTransition | null = null;
             if (newTotalInvested.gte(netAmount)) {
               fundedTransition = await this.stateMachine.transition(

@@ -107,7 +107,7 @@ async function waitFor(
   }
 }
 
-function expectServiceError(fn: () => unknown, code: string, statusCode?: number): void {
+function _expectServiceError(fn: () => unknown, code: string, statusCode?: number): void {
   let caught: { code?: string; statusCode?: number } | undefined;
   try {
     fn();
@@ -157,13 +157,12 @@ describe("DocumentExportService jobs", () => {
 
   it("reports monotonic, bounded progress and reaches 100 only on completion", async () => {
     const seen: number[] = [];
-    let service!: DocumentExportService;
     let jobId = "";
     const fetchFile = jest.fn(async () => {
       seen.push((await service.getJobStatus(jobId, OWNER))!.progress);
       return Buffer.from("x");
     });
-    service = makeService(makeDocuments(4), fetchFile, tempDir);
+    const service = makeService(makeDocuments(4), fetchFile, tempDir);
 
     ({ jobId } = await service.requestExport(INVOICE_ID, OWNER));
     await waitFor(async () => (await service.getJobStatus(jobId, OWNER))!.status === "completed");

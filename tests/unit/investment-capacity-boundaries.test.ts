@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import { DataSource, EntityManager } from "typeorm";
+import { DataSource, EntityManager as _EntityManager } from "typeorm";
 import { Decimal } from "decimal.js";
 import { InvestmentService } from "../../src/services/investment.service";
 import { Invoice } from "../../src/models/Invoice.model";
@@ -41,7 +41,7 @@ describe("Investment Capacity Boundaries & Concurrency Hardening", () => {
 
     const manager = {
       createQueryBuilder: (_entity?: unknown, _alias?: string) => {
-        let updateParams: Record<string, unknown> = {};
+        const updateParams: Record<string, unknown> = {};
         const builder = {
           setLock: () => builder,
           where: (_clause: string, params: { id: string }) => {

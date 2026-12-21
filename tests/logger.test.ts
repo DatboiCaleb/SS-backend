@@ -14,7 +14,7 @@ function makeBaseLogger(): any {
     warn: jest.fn(),
     error: jest.fn(),
     isLevelEnabled: jest.fn(() => true),
-    child: jest.fn((metadata: unknown) => makeBaseLogger()),
+    child: jest.fn((_metadata: unknown) => makeBaseLogger()),
   };
 }
 

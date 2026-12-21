@@ -10,7 +10,10 @@ import { createInvestmentService } from "../../src/services/investment.service";
 import { createSettlementService } from "../../src/services/settlement.service";
 import { createMarketplaceService } from "../../src/services/marketplace.service";
 import { createNotificationService } from "../../src/services/notification.service";
-import type { IPFSService, IPFSUploadResult } from "../../src/services/ipfs.service";
+import type {
+  IPFSService,
+  IPFSUploadResult as _IPFSUploadResult,
+} from "../../src/services/ipfs.service";
 import { User } from "../../src/models/User.model";
 import { Investment } from "../../src/models/Investment.model";
 import { Invoice } from "../../src/models/Invoice.model";

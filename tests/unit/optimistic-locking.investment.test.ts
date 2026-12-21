@@ -3,9 +3,14 @@ import { DataSource } from "typeorm";
 import { Invoice } from "../../src/models/Invoice.model";
 import { Investment } from "../../src/models/Investment.model";
 import { User } from "../../src/models/User.model";
-import { InvoiceStatus, InvestmentStatus, UserType, KYCStatus } from "../../src/types/enums";
+import {
+  InvoiceStatus,
+  InvestmentStatus,
+  UserType as _UserType,
+  KYCStatus as _KYCStatus,
+} from "../../src/types/enums";
 import { InvestmentService } from "../../src/services/investment.service";
-import { ServiceError } from "../../src/utils/service-error";
+import { ServiceError as _ServiceError } from "../../src/utils/service-error";
 import { createInvestmentService } from "../../src/services/investment.service";
 import Decimal from "decimal.js";
 
@@ -46,6 +51,7 @@ describe("Investment optimistic locking concurrency (issue #143)", () => {
     }) as unknown as Invoice;
 
   const createMockInvestment = (overrides: Partial<Investment> = {}): Investment =>
+  const _createMockInvestment = (overrides: Partial<Investment> = {}): Investment =>
     ({
       id: `inv-${crypto.randomUUID()}`,
       invoiceId,
@@ -190,7 +196,7 @@ describe("Investment optimistic locking concurrency (issue #143)", () => {
   it("handles 10 concurrent investment requests without over-subscription", async () => {
     const investorCount = 10;
     const investmentAmount = "1000.0000";
-    const expectedTotal = new Decimal(investmentAmount).times(investorCount).toFixed(4);
+    const _expectedTotal = new Decimal(investmentAmount).times(investorCount).toFixed(4);
 
     const results: Array<{ success: boolean; error?: string }> = [];
 

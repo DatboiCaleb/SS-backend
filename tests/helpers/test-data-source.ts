@@ -28,6 +28,7 @@ function patchEntityMetadataForSQLite(): void {
       originalColumnTypes.set(col, col.options.type);
     }
     if (col.options.type === "timestamptz") {
+    if (col.options.type === "timestamptz" || col.options.type === "timestamp") {
       col.options.type = "datetime" as unknown as typeof col.options.type;
     }
     if (col.options.type === "jsonb") {

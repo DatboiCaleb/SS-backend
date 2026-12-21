@@ -173,6 +173,30 @@ export function createMigrationDataSource(url: string): DataSource {
   });
 }
 
+// Start pool monitor for postgres connections
+if (process.env.NODE_ENV !== "test") {
+  startPoolMonitor(() => {
+    try {
+      // TypeORM exposes the underlying pg pool via driver.master/slave
+      const pool = (
+        dataSource.driver as unknown as {
+          master?: { totalCount: number; idleCount: number; waitingCount: number };
+        }
+      )?.master;
+      if (pool && typeof pool.totalCount === "number") {
+        return {
+          totalCount: pool.totalCount,
+          idleCount: pool.idleCount,
+          waitingCount: pool.waitingCount,
+        };
+      }
+    } catch {
+      // Ignore — pool not yet initialised
+    }
+    return null;
+  });
+}
+
 // Start pool monitor for production (postgres) connections
 if (!isDevelopment) {
   startPoolMonitor(getRawPool);

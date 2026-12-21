@@ -1,6 +1,6 @@
 import { AddMarketplaceIndexes1711000000000 } from "../../src/migrations/1711000000000-AddMarketplaceIndexes";
-import { AppError } from "../../src/utils/http-error";
-import { QueryRunner } from "typeorm";
+import { AppError as _AppError } from "../../src/utils/http-error";
+import { QueryRunner as _QueryRunner } from "typeorm";
 import { jest } from "@jest/globals";
 
 describe("AddMarketplaceIndexes Migration - Issue #144", () => {

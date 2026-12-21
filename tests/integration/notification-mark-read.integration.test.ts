@@ -2,7 +2,7 @@ import crypto from "crypto";
 import {
   NotificationService,
   NotificationRepositoryContract,
-  NotificationPage,
+  NotificationPage as _NotificationPage,
 } from "../../src/services/notification.service";
 import { NotificationType } from "../../src/types/enums";
 

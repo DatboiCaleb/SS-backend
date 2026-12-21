@@ -18,7 +18,7 @@ import {
 import {
   SubscriptionExpiryNotifierService,
   createSubscriptionExpiryNotifierService,
-  InMemorySubscriptionDedupeStore,
+  InMemorySubscriptionDedupeStore as _InMemorySubscriptionDedupeStore,
   type SubscriptionCandidate,
   type SubscriptionNotificationSink,
   type SubscriptionCandidateSource,
@@ -291,7 +291,7 @@ describe("runStartupCatchUpJob", () => {
   });
 
   it("AC-5: catch-up failure does not interfere with subsequent direct job runs", async () => {
-    const { sink, sent } = createMockSink();
+    const { sink } = createMockSink();
     const expiryDate = new Date("2026-10-20T12:00:00.000Z");
     const now = new Date("2026-10-17T12:00:00.000Z");
 
@@ -388,7 +388,6 @@ describe("scheduleSubscriptionExpiryJob", () => {
   });
 
   it("AC-1: fires catch-up immediately (setTimeout 0) on startup", async () => {
-    const { sink } = createMockSink();
     const mockDailyCheck = jest.fn().mockResolvedValue({
       runId: "r1",
       totalChecked: 0,
@@ -573,7 +572,6 @@ describe("runSubscriptionExpiryJob", () => {
 describe("Cross-replica deduplication", () => {
   it("AC-2: second concurrent replica is blocked by DB unique constraint and treated as benign duplicate", async () => {
     // Both replicas share the same dedupeMap (simulating the shared DB).
-    const { sink } = createMockSink();
     const sent: SentNotification[] = [];
     const dbDedupeMap = new Map<string, boolean>();
 

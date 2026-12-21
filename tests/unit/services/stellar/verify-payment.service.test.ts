@@ -3,6 +3,9 @@ import {
   PaymentVerificationInput,
 } from "../../../../src/services/stellar/verify-payment.service";
 import { ServiceError } from "../../../../src/utils/service-error";
+  PaymentVerificationInput as _PaymentVerificationInput,
+} from "../../../../src/services/stellar/verify-payment.service";
+import { ServiceError as _ServiceError } from "../../../../src/utils/service-error";
 import { createInvestmentFundingMemo } from "../../../../src/utils/stellar-memo";
 import { InvestmentStatus, TransactionStatus, TransactionType } from "../../../../src/types/enums";
 import type { Investment } from "../../../../src/models/Investment.model";

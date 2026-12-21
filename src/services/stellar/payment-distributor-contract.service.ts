@@ -12,6 +12,13 @@ import type { AppLogger } from "../../observability/logger";
 import { logger as globalLogger } from "../../observability/logger";
 import { ServiceError } from "../../utils/service-error";
 import { mapSorobanError } from "./soroban-error-mapper";
+import { assertContractMethod } from "./contract-abi-drift.service";
+import {
+  RoyaltySplitDistributionService,
+  type RoyaltySplitSnapshotStore,
+  type RoyaltySplitSubmissionRecord,
+  type RoyaltySplitValidationRequest,
+} from "../royalty-split-validator.service";
 
 /**
  * A single payout leg: an on-chain destination and the amount (in stroops)
@@ -146,7 +153,7 @@ export class PaymentDistributorContractService {
     );
 
     return this.contract.call(
-      "distribute_payouts",
+      assertContractMethod(this.contractId, "distribute_payouts"),
       nativeToScVal(invoiceId, { type: "symbol" }),
       recipientAddressesScVal,
       recipientAmountsScVal,
@@ -237,5 +244,17 @@ export class PaymentDistributorContractService {
       });
       throw mapped.error;
     }
+  }
+
+  /**
+   * Validates royalty splits, persists an immutable reconciliation snapshot,
+   * and submits the exact-stroop distribution only when every split invariant holds.
+   */
+  public async distributeValidatedRoyaltySplits(
+    request: RoyaltySplitValidationRequest,
+    snapshotStore: RoyaltySplitSnapshotStore
+  ): Promise<RoyaltySplitSubmissionRecord> {
+    const coordinator = new RoyaltySplitDistributionService(snapshotStore, this);
+    return coordinator.distributeWithValidation(request);
   }
 }
