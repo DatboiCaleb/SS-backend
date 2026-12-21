@@ -11,6 +11,8 @@ import { applyRateLimiters } from "./middleware/rate-limit.middleware";
 import { createRequestObservabilityMiddleware } from "./middleware/request-observability.middleware";
 import { sanitizeInputMiddleware } from "./middleware/sanitize-input.middleware";
 import { createMaintenanceModeMiddleware } from "./middleware/maintenance-mode.middleware";
+import { MaintenanceModeService } from "./services/maintenance-mode.service";
+import { createDownloadsRouter } from "./routes/downloads.routes";
 
 import { logger, type AppLogger } from "./observability/logger";
 import { getMetricsContentType, MetricsRegistry } from "./observability/metrics";
@@ -40,6 +42,11 @@ import {
   createPayoutAddressRouter,
   createSuspensionAppealRouter,
 } from "./routes/governance.routes";
+import type { EventIndexerService } from "./services/stellar/event-indexer.service";
+import type { WorkerHealthRegistry } from "./observability/worker-health";
+import type { HorizonCursorHealthGuard } from "./services/stellar/horizon-cursor-health.service";
+import type { InvoiceFraudReportService } from "./services/invoice-fraud-report.service";
+import type { CreatorRevenueAnomalyService } from "./services/creator-revenue-anomaly.service";
 import { createInvestorRouter } from "./routes/investor.routes";
 import type { InvestorSettlementHistoryService } from "./services/investor-settlement-history.service";
 import { createPortfolioRouter } from "./routes/portfolio.routes";
@@ -54,6 +61,7 @@ import type { DividendCycleService } from "./services/dividend-cycle.service";
 import type { DividendDistributionService } from "./services/dividend-distribution.service";
 import type { RoyaltyEarningsService } from "./services/royalty-earnings.service";
 import type { SubscriptionStatusService } from "./services/subscription-status.service";
+import type { SubscriptionGracePolicy } from "./lib/subscription-grace-policy";
 import type { OnboardingService } from "./services/onboarding.service";
 import type { AtomicSwapService } from "./services/atomic-swap.service";
 import type { AclService } from "./services/acl.service";
@@ -117,7 +125,7 @@ import type { YieldBoostService } from "./services/yield-boost.service";
 import type { SecondaryAuctionService } from "./services/secondary-auction.service";
 import type { InvestorAccreditationService } from "./services/investor-accreditation.service";
 
-import dataSource from "./config/database";
+import dataSource, { getPoolSnapshot } from "./config/database";
 import { getStellarNetworksConfig } from "./config/stellar-networks";
 import { getRedisClient } from "./config/redis";
 import packageInfo from "../package.json";
@@ -248,6 +256,16 @@ export interface AppDependencies {
   kycService?: KycService;
   invoiceSearchService?: InvoiceSearchService;
   adminUserService?: AdminUserService;
+  /** Optional: enables /api/v1/admin/indexer pause/resume controls (issue #1013). */
+  eventIndexer?: EventIndexerService;
+  /** Optional: enables /api/v1/admin/workers/health diagnostics (issue #1010). */
+  workerHealthRegistry?: WorkerHealthRegistry;
+  /** Optional: enables Horizon pagination cursor health diagnostics (issue #888). */
+  horizonCursorHealth?: HorizonCursorHealthGuard;
+  /** Optional: enables /api/v1/admin/fraud-reports deduplicated views (issue #890). */
+  fraudReportService?: InvoiceFraudReportService;
+  /** Optional: enables /api/v1/admin/revenue-anomalies diagnostics (issue #899). */
+  revenueAnomalyService?: CreatorRevenueAnomalyService;
   /** Defaults to reading users.is_suspended from the app data source. */
   suspensionLookup?: SuspensionLookup;
   /** Issue #891 — enables /api/v1/suspension-appeals. */
@@ -262,6 +280,8 @@ export interface AppDependencies {
   dividendReconciliationService?: DividendReconciliationService;
   royaltyStatementsService?: RoyaltyStatementsService;
   subscriptionStatusService?: SubscriptionStatusService;
+  /** Issue #896 — subscription grace-period policy, published read-only. */
+  subscriptionGracePolicy?: SubscriptionGracePolicy;
   onboardingService?: OnboardingService;
   swapService?: AtomicSwapService;
   aclService?: AclService;
@@ -304,6 +324,7 @@ export interface AppDependencies {
   metricsRegistry?: MetricsRegistry;
   readinessChecks?: ReadinessChecks;
   config?: import("./config/env").AppConfig;
+  maintenanceMode?: MaintenanceModeService;
   /** Optional: enables waitlist management endpoints (issue #599) */
   waitlistService?: WaitlistService;
 
@@ -334,6 +355,11 @@ export function createApp({
   kycService,
   invoiceSearchService,
   adminUserService,
+  eventIndexer,
+  workerHealthRegistry,
+  horizonCursorHealth,
+  fraudReportService,
+  revenueAnomalyService,
   suspensionLookup,
   suspensionAppealService,
   payoutAddressService,
@@ -345,6 +371,7 @@ export function createApp({
   dividendReconciliationService,
   royaltyStatementsService,
   subscriptionStatusService,
+  subscriptionGracePolicy,
   onboardingService,
   swapService,
   aclService,
@@ -386,6 +413,8 @@ export function createApp({
   http,
 }: AppDependencies) {
   const app = express();
+  const maintenanceMode =
+    configuredMaintenanceMode ?? new MaintenanceModeService(config?.maintenance);
   setSettlementMetricsRegistry(metricsRegistry);
   setReliabilityMetricsRegistry(metricsRegistry);
 
@@ -409,9 +438,10 @@ export function createApp({
 
   app.use(
     cors({
-      origin: http?.corsAllowedOrigins && http.corsAllowedOrigins.length > 0
-        ? http.corsAllowedOrigins
-        : false,
+      origin:
+        http?.corsAllowedOrigins && http.corsAllowedOrigins.length > 0
+          ? http.corsAllowedOrigins
+          : false,
       credentials: http?.corsAllowCredentials ?? false,
     })
   );
@@ -539,12 +569,24 @@ export function createApp({
       }),
     ]);
     const dependencies = { database, redis, migrations, stellarConfig };
-    const ready = Object.values(dependencies).every((dependency) => dependency.status === "ok");
+    const maintenanceEnabled = maintenanceMode.isEnabled();
+    const ready =
+      !maintenanceEnabled &&
+      Object.values(dependencies).every((dependency) => dependency.status === "ok");
 
     res.status(ready ? 200 : 503).json({
       success: ready,
       data: {
-        status: ready ? "ready" : "not_ready",
+        status: maintenanceEnabled ? "maintenance" : ready ? "ready" : "not_ready",
+        ...(maintenanceEnabled
+          ? {
+              mode: "maintenance",
+              maintenanceMode: {
+                enabled: true,
+                message: maintenanceMode.getStatus().message,
+              },
+            }
+          : {}),
         dependencies,
       },
     });
@@ -566,6 +608,17 @@ export function createApp({
 
   if (metricsEnabled) {
     app.get("/metrics", (_req, res) => {
+      const poolSnapshot = getPoolSnapshot();
+      metricsRegistry.recordPoolSample(
+        poolSnapshot && {
+          activeCount: poolSnapshot.activeCount,
+          idleCount: poolSnapshot.idleCount,
+          waitingCount: poolSnapshot.waitingCount,
+          utilisation: poolSnapshot.utilisation,
+          max: poolSnapshot.max,
+          acquireFailures: poolSnapshot.acquireFailures,
+        }
+      );
       res.setHeader("Content-Type", getMetricsContentType());
       res.send(metricsRegistry.renderPrometheusMetrics());
     });
@@ -605,10 +658,7 @@ export function createApp({
   app.use("/", createOnchainEventViewsRouter(dataSource));
 
   if (downloadCapabilityService) {
-    app.use(
-      "/api/v1/downloads",
-      createDownloadsRouter({ authService, downloadCapabilityService })
-    );
+    app.use("/api/v1/downloads", createDownloadsRouter({ authService, downloadCapabilityService }));
   }
 
   if (kycService) {
@@ -748,7 +798,10 @@ export function createApp({
   }
 
   if (investorInsightsService && authService) {
-    app.use("/api/v1/investors", createInvestorInsightsRouter(investorInsightsService, authService));
+    app.use(
+      "/api/v1/investors",
+      createInvestorInsightsRouter(investorInsightsService, authService)
+    );
   }
 
   if (watchlistService && authService) {
@@ -782,19 +835,36 @@ export function createApp({
   if (dividendCycleService) {
     app.use(
       "/api/v1/dividends",
-      createDividendsRouter({ dividendCycleService, authService, dividendDistributionService, payoutClaimsService, dividendReconciliationService })
+      createDividendsRouter({
+        dividendCycleService,
+        authService,
+        dividendDistributionService,
+        payoutClaimsService,
+        dividendReconciliationService,
+      })
     );
   }
 
   // ---- Royalties: creator earnings and claim history (issue #537) ----
   if (royaltyEarningsService) {
-    app.use("/api/v1/royalties", createRoyaltiesRouter({ royaltyEarningsService, authService, payoutClaimsService, royaltyStatementsService }));
+    app.use(
+      "/api/v1/royalties",
+      createRoyaltiesRouter({
+        royaltyEarningsService,
+        authService,
+        payoutClaimsService,
+        royaltyStatementsService,
+      })
+    );
   }
 
   // ---- Subscriptions: gated-content access check (issue #539) ----
   // Public read: a content gate has to answer before the visitor is known.
-  if (subscriptionStatusService) {
-    app.use("/api/v1/subscriptions", createSubscriptionsRouter({ subscriptionStatusService }));
+  if (subscriptionStatusService || subscriptionGracePolicy) {
+    app.use(
+      "/api/v1/subscriptions",
+      createSubscriptionsRouter({ subscriptionStatusService, gracePolicy: subscriptionGracePolicy })
+    );
   }
 
   // ---- Onboarding: tour completion state (issue #540) ----
@@ -834,6 +904,7 @@ export function createApp({
         authService,
         aclService,
         invoiceService,
+        investmentService,
         kycService,
         adminUserService,
         extensionService,
@@ -845,6 +916,13 @@ export function createApp({
         waitlistService,
         notificationService,
         notificationDispatcher,
+        maintenanceMode,
+        eventIndexer,
+        workerHealthRegistry,
+        horizonCursorHealth,
+        fraudReportService,
+        revenueAnomalyService,
+        logger: appLogger,
       })
     );
   }

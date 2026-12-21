@@ -63,6 +63,10 @@ export interface AppConfig {
     intervalMs: number;
     batchSize: number;
   };
+  maintenance: {
+    enabled: boolean;
+    message: string | null;
+  };
   /** Issue #783 — secondary market listing rules. */
   secondaryMarket: {
     /** Lock-up after an invoice is funded before holdings can be listed. 0 disables. */
@@ -127,6 +131,26 @@ export interface AppConfig {
     invoiceDetailTtlSeconds: number;
     enabled: boolean;
   };
+  /** Issue #903 — key merge proposal timeout handling. */
+  keyMergeProposal: {
+    /** Whether the expiry worker runs. Default true. */
+    enabled: boolean;
+    /** How often the worker sweeps for expired proposals (ms). Default 10 min. */
+    intervalMs: number;
+    /** How many proposals to process per sweep. Default 50. */
+    batchSize: number;
+    /**
+     * How long a pending proposal may remain open before auto-expiry (ms).
+     * 0 disables backend expiry (relies on on-chain deadline only). Default 7 days.
+     */
+    proposalTimeoutMs: number;
+    /**
+     * Additional grace period after `votingDeadline` before the backend
+     * expires proposals that never received an on-chain execution event (ms).
+     * 0 means expire immediately when votingDeadline passes. Default 1 hour.
+     */
+    reviewGracePeriodMs: number;
+  };
 }
 
 // ---------------- DEFAULTS ----------------
@@ -139,6 +163,13 @@ const DEFAULT_METRICS_ENABLED = true;
 const DEFAULT_CACHE_ENABLED = true;
 const DEFAULT_CACHE_TTL_INVOICES_LIST = 30; // 30 seconds
 const DEFAULT_CACHE_TTL_INVOICE_DETAIL = 60; // 60 seconds
+
+// Issue #903 — key merge proposal expiry defaults
+const DEFAULT_KEY_MERGE_EXPIRY_ENABLED = true;
+const DEFAULT_KEY_MERGE_EXPIRY_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
+const DEFAULT_KEY_MERGE_EXPIRY_BATCH_SIZE = 50;
+const DEFAULT_KEY_MERGE_PROPOSAL_TIMEOUT_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const DEFAULT_KEY_MERGE_REVIEW_GRACE_PERIOD_MS = 60 * 60 * 1000; // 1 hour
 
 const DEFAULT_RECONCILIATION_ENABLED = false;
 const DEFAULT_RECONCILIATION_INTERVAL_MS = 30 * 1000;
@@ -465,6 +496,15 @@ export function getConfig(): AppConfig {
       ),
     },
 
+    maintenance: {
+      enabled: parseBoolean(
+        process.env.MAINTENANCE_MODE_ENABLED,
+        false,
+        "MAINTENANCE_MODE_ENABLED"
+      ),
+      message: process.env.MAINTENANCE_MODE_MESSAGE?.trim() || null,
+    },
+
     secondaryMarket: {
       lockUpPeriodSeconds: parseNonNegativeInteger(
         process.env.SECONDARY_MARKET_LOCK_UP_PERIOD_SECONDS,
@@ -583,6 +623,34 @@ export function getConfig(): AppConfig {
         "CACHE_TTL_INVOICE_DETAIL"
       ),
       enabled: parseBoolean(process.env.CACHE_ENABLED, DEFAULT_CACHE_ENABLED, "CACHE_ENABLED"),
+    },
+
+    keyMergeProposal: {
+      enabled: parseBoolean(
+        process.env.KEY_MERGE_EXPIRY_ENABLED,
+        DEFAULT_KEY_MERGE_EXPIRY_ENABLED,
+        "KEY_MERGE_EXPIRY_ENABLED"
+      ),
+      intervalMs: parsePositiveInteger(
+        process.env.KEY_MERGE_EXPIRY_INTERVAL_MS,
+        DEFAULT_KEY_MERGE_EXPIRY_INTERVAL_MS,
+        "KEY_MERGE_EXPIRY_INTERVAL_MS"
+      ),
+      batchSize: parsePositiveInteger(
+        process.env.KEY_MERGE_EXPIRY_BATCH_SIZE,
+        DEFAULT_KEY_MERGE_EXPIRY_BATCH_SIZE,
+        "KEY_MERGE_EXPIRY_BATCH_SIZE"
+      ),
+      proposalTimeoutMs: parsePositiveInteger(
+        process.env.KEY_MERGE_PROPOSAL_TIMEOUT_MS,
+        DEFAULT_KEY_MERGE_PROPOSAL_TIMEOUT_MS,
+        "KEY_MERGE_PROPOSAL_TIMEOUT_MS"
+      ),
+      reviewGracePeriodMs: parsePositiveInteger(
+        process.env.KEY_MERGE_REVIEW_GRACE_PERIOD_MS,
+        DEFAULT_KEY_MERGE_REVIEW_GRACE_PERIOD_MS,
+        "KEY_MERGE_REVIEW_GRACE_PERIOD_MS"
+      ),
     },
   };
 }

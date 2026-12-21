@@ -171,8 +171,7 @@ export class VerifyPaymentService {
 
     const matchedPayment = await this.fetchAndValidatePayment(
       input.stellarTxHash,
-      investment.investmentAmount,
-      investment.investorWallet ?? null,
+      investment,
       input.operationIndex
     );
 
@@ -182,6 +181,28 @@ export class VerifyPaymentService {
 
         if (!lockedInvestment) {
           throw new ServiceError("investment_not_found", "Investment not found.", 404);
+        }
+
+        const expectedMemo = createInvestmentFundingMemo(
+          lockedInvestment.invoiceId,
+          lockedInvestment.id
+        );
+        if (
+          ((lockedInvestment.stellarMemoType !== null &&
+            lockedInvestment.stellarMemoType !== undefined) ||
+            (lockedInvestment.stellarMemo !== null && lockedInvestment.stellarMemo !== undefined)) &&
+          !isInvestmentFundingMemo(
+            lockedInvestment.stellarMemoType,
+            lockedInvestment.stellarMemo,
+            lockedInvestment.invoiceId,
+            lockedInvestment.id
+          )
+        ) {
+          throw new ServiceError(
+            "invalid_funding_memo",
+            "Investment has an invalid funding memo reference.",
+            422
+          );
         }
 
         if (matchedPayment.sourceAccount !== lockedInvestment.investorWallet) {
@@ -242,6 +263,26 @@ export class VerifyPaymentService {
           );
         }
 
+        if (
+          existingTransaction &&
+          ((existingTransaction.stellarMemoType !== null &&
+            existingTransaction.stellarMemoType !== undefined) ||
+            (existingTransaction.stellarMemo !== null &&
+              existingTransaction.stellarMemo !== undefined)) &&
+          !isInvestmentFundingMemo(
+            existingTransaction.stellarMemoType,
+            existingTransaction.stellarMemo,
+            lockedInvestment.invoiceId,
+            lockedInvestment.id
+          )
+        ) {
+          throw new ServiceError(
+            "reconciliation_conflict",
+            "Transaction row is already linked to a different Stellar memo.",
+            409
+          );
+        }
+
         const transaction =
           existingTransaction ??
           unitOfWork.createTransaction({
@@ -270,10 +311,14 @@ export class VerifyPaymentService {
         transaction.status = TransactionStatus.COMPLETED;
         transaction.stellarTxHash = input.stellarTxHash;
         transaction.stellarOperationIndex = matchedPayment.operationIndex;
+        transaction.stellarMemoType = expectedMemo.type;
+        transaction.stellarMemo = expectedMemo.value;
 
         lockedInvestment.status = InvestmentStatus.CONFIRMED;
         lockedInvestment.transactionHash = input.stellarTxHash;
         lockedInvestment.stellarOperationIndex = matchedPayment.operationIndex;
+        lockedInvestment.stellarMemoType = expectedMemo.type;
+        lockedInvestment.stellarMemo = expectedMemo.value;
 
         const savedTransaction = await unitOfWork.saveTransaction(transaction);
         await unitOfWork.saveInvestment(lockedInvestment);
@@ -313,10 +358,10 @@ export class VerifyPaymentService {
 
   private async fetchAndValidatePayment(
     stellarTxHash: string,
-    expectedAmount: string,
-    expectedSourceAccount: string | null,
+    investment: Investment,
     operationIndex?: number
   ): Promise<PaymentMatch> {
+    const expectedSourceAccount = investment.investorWallet ?? null;
     const rawTransaction = await this.fetchJson<HorizonTransactionResponse>(
       `/transactions/${stellarTxHash}`
     );
@@ -364,6 +409,8 @@ export class VerifyPaymentService {
         operation.destination === this.config.escrowPublicKey &&
         expectedSourceAccount !== null &&
         operation.sourceAccount === expectedSourceAccount &&
+        (operation.memoType === null ||
+          (operation.memoType === expectedMemo.type && operation.memo === expectedMemo.value)) &&
         operation.amount !== null &&
         amountsWithinDelta(
           operation.amount,
