@@ -36,6 +36,12 @@ import {
   type SuspensionLookup,
 } from "./middleware/suspended-wallet.middleware";
 import type { AdminUserService } from "./services/admin-user.service";
+import type { IssuerSuspensionAppealService } from "./services/issuer-suspension-appeal.service";
+import type { PayoutAddressService } from "./services/payout-address.service";
+import {
+  createPayoutAddressRouter,
+  createSuspensionAppealRouter,
+} from "./routes/governance.routes";
 import type { EventIndexerService } from "./services/stellar/event-indexer.service";
 import type { WorkerHealthRegistry } from "./observability/worker-health";
 import type { HorizonCursorHealthGuard } from "./services/stellar/horizon-cursor-health.service";
@@ -262,6 +268,10 @@ export interface AppDependencies {
   revenueAnomalyService?: CreatorRevenueAnomalyService;
   /** Defaults to reading users.is_suspended from the app data source. */
   suspensionLookup?: SuspensionLookup;
+  /** Issue #891 — enables /api/v1/suspension-appeals. */
+  suspensionAppealService?: IssuerSuspensionAppealService;
+  /** Issue #894 — enables /api/v1/payout-addresses. */
+  payoutAddressService?: PayoutAddressService;
   ratingsLeaderboardService?: RatingsLeaderboardService;
   dividendCycleService?: DividendCycleService;
   dividendDistributionService?: DividendDistributionService;
@@ -351,6 +361,8 @@ export function createApp({
   fraudReportService,
   revenueAnomalyService,
   suspensionLookup,
+  suspensionAppealService,
+  payoutAddressService,
   ratingsLeaderboardService,
   dividendCycleService,
   dividendDistributionService,
@@ -612,6 +624,15 @@ export function createApp({
     });
   }
 
+  // Issue #891 — the one place a suspended issuer can still reach: submitting
+  // and tracking a suspension appeal. Mounted ahead of the suspension guard.
+  if (suspensionAppealService) {
+    app.use(
+      "/api/v1/suspension-appeals",
+      createSuspensionAppealRouter(suspensionAppealService, authService)
+    );
+  }
+
   // Every request with a bearer token for a suspended wallet gets a 403,
   // on all authenticated routes.
   app.use(
@@ -623,6 +644,13 @@ export function createApp({
   );
 
   app.use("/api/v1/auth", createAuthRouter(authService, appLogger));
+  // Issue #894 — payout address change requests for issuers and investors.
+  if (payoutAddressService) {
+    app.use(
+      "/api/v1/payout-addresses",
+      createPayoutAddressRouter(payoutAddressService, authService)
+    );
+  }
   app.use("/auth", createAuthRouter(authService, appLogger));
   app.use("/api/v1", createCommunityProgramsRouter(dataSource, authService));
   // #672-#675 — minimal read views over already-indexed syndicate/risk/loyalty/pool events.
@@ -886,6 +914,7 @@ export function createApp({
         invoiceEscrowContractService,
         feeScheduleService,
         waitlistService,
+        notificationService,
         notificationDispatcher,
         maintenanceMode,
         eventIndexer,
