@@ -493,6 +493,7 @@ export function createKeyMergeProposalRepository(
           votingDeadline: input.votingDeadline ?? null,
           timelockExpiry: input.timelockExpiry ?? null,
           migrationSummary: null,
+          expiresAt: input.expiresAt ?? null,
           proposedAt: input.proposedAt,
           proposalTxHash: input.proposalTxHash ?? null,
           ledgerSequence: input.ledgerSequence ?? null,
@@ -609,7 +610,10 @@ export function createKeyMergeProposalRepository(
           )`,
           { asOf, gracePeriodMs }
         )
-        .orderBy("LEAST(COALESCE(p.expires_at, 'infinity'::timestamptz), COALESCE(p.voting_deadline, 'infinity'::timestamptz))", "ASC")
+        .orderBy(
+          "LEAST(COALESCE(p.expires_at, 'infinity'::timestamptz), COALESCE(p.voting_deadline, 'infinity'::timestamptz))",
+          "ASC"
+        )
         .take(limit)
         .getMany();
     },

@@ -1,8 +1,5 @@
 import {
   VerifyPaymentService,
-  PaymentVerificationInput,
-} from "../../../../src/services/stellar/verify-payment.service";
-import { ServiceError } from "../../../../src/utils/service-error";
   PaymentVerificationInput as _PaymentVerificationInput,
 } from "../../../../src/services/stellar/verify-payment.service";
 import { ServiceError as _ServiceError } from "../../../../src/utils/service-error";

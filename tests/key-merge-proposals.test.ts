@@ -171,6 +171,8 @@ function fakeMergeProposalRepository(
         timelockExpiry: input.timelockExpiry ?? null,
         migrationSummary: null,
         proposedAt: input.proposedAt,
+        expiresAt: input.expiresAt ?? null,
+        expiredAt: null,
         executedAt: null,
         proposalTxHash: input.proposalTxHash ?? null,
         executionTxHash: null,

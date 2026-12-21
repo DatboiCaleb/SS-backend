@@ -6,6 +6,7 @@ describe("KYC webhook key rotation configuration", () => {
   beforeEach(() => {
     process.env = {
       ...originalEnvironment,
+      PORT: "3000",
       JWT_SECRET: "test-jwt-secret",
       IPFS_API_URL: "https://ipfs.example.test",
       IPFS_JWT: "test-ipfs-token",

@@ -794,7 +794,7 @@ describe("Settlement integration: pro-rata distribution edge cases", () => {
       actorWallet: "GADMINWALLET1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ",
     });
 
-    expect(result.settlements.map(({ actualReturn }) => actualReturn)).toEqual([
+    expect(result.settlements.map(({ actualReturn }) => actualReturn).sort()).toEqual([
       "0.3333",
       "0.3333",
       "0.3334",

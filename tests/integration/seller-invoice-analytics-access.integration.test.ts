@@ -91,8 +91,6 @@ class InMemoryInvestmentRepository {
       leftJoinAndSelect: function () {
         return queryBuilder;
       },
-      where: function (condition: string, params: { invoiceId: string }) {
-        queryBuilder.filtered = [...self.investments.values()].filter(
       where: (condition: string, params: { invoiceId: string }) => {
         queryBuilder.filtered = [...this.investments.values()].filter(
           (inv) => inv.invoiceId === params.invoiceId

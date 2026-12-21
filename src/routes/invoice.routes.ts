@@ -116,7 +116,6 @@ const getInvoicesQuerySchema = z.object({
       z.nativeEnum(InvoiceStatus, { message: "status must be one of the allowed invoice statuses" })
     )
     .optional(),
-  status: z.string().trim().toLowerCase().pipe(z.nativeEnum(InvoiceStatus)).optional(),
   cursor: z.string().nullable().optional(),
 });
 

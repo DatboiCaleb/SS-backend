@@ -387,7 +387,12 @@ class TypeOrmNotificationRepository implements NotificationRepositoryContract {
         let startIndex = (page - 1) * limit;
         if (cursor) {
           const decoded = Buffer.from(cursor, "base64").toString("utf8").split("::");
-          if (decoded.length !== 2 || !decoded[0] || !decoded[1] || Number.isNaN(Date.parse(decoded[0]))) {
+          if (
+            decoded.length !== 2 ||
+            !decoded[0] ||
+            !decoded[1] ||
+            Number.isNaN(Date.parse(decoded[0]))
+          ) {
             throw new HttpError(400, "Invalid notification cursor.");
           }
           const [cursorTimestampStr, cursorId] = decoded;

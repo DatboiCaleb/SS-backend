@@ -50,7 +50,6 @@ describe("Investment optimistic locking concurrency (issue #143)", () => {
       transactions: [],
     }) as unknown as Invoice;
 
-  const createMockInvestment = (overrides: Partial<Investment> = {}): Investment =>
   const _createMockInvestment = (overrides: Partial<Investment> = {}): Investment =>
     ({
       id: `inv-${crypto.randomUUID()}`,
