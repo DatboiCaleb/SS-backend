@@ -1,10 +1,6 @@
-import {
-  Entity,
-  PrimaryGeneratedColumn,
-  Column,
-  CreateDateColumn,
-  Index,
-} from "typeorm";
+import { Entity, PrimaryGeneratedColumn, Column, CreateDateColumn, Index } from "typeorm";
+
+export type PoolRebalanceStatus = "pending" | "executing" | "executed";
 
 /**
  * Pool rebalance proposals and executions (#684), indexed from
@@ -19,9 +15,14 @@ export class PoolRebalance {
   @Index("idx_pool_rebalances_pool_id")
   poolId!: string;
 
+  /**
+   * `executing` marks a pending proposal an admin has submitted through the
+   * snapshot-bound execute endpoint (#900) and is awaiting its
+   * PoolRebalanceExecuted event.
+   */
   @Column({ type: "varchar", length: 32 })
   @Index("idx_pool_rebalances_status")
-  status!: "pending" | "executed";
+  status!: PoolRebalanceStatus;
 
   @Column({ name: "old_weights", type: "jsonb" })
   oldWeights!: Record<string, string>;

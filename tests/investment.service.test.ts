@@ -5,6 +5,7 @@ import { Investment } from "../src/models/Investment.model";
 import { InvoiceStatus, InvestmentStatus } from "../src/types/enums";
 import { ServiceError } from "../src/utils/service-error";
 import { InvoiceStatusHistory } from "../src/models/InvoiceStatusHistory.model";
+import { createInvestmentFundingMemo } from "../src/utils/stellar-memo";
 
 const INVESTOR_WALLET = "GINVESTORWALLET1234567890ABCDEFGHIJKLMNOPQRSTUV";
 
@@ -31,7 +32,11 @@ describe("InvestmentService", () => {
     mockDataSource = {
       transaction: jest.fn().mockImplementation((cb) => cb(mockEntityManager)),
       getRepository: jest.fn().mockReturnValue({
-        findOne: jest.fn().mockResolvedValue({ walletAddress: INVESTOR_WALLET, termsVersion: "1", acknowledgedAt: new Date() }),
+        findOne: jest.fn().mockResolvedValue({
+          walletAddress: INVESTOR_WALLET,
+          termsVersion: "1",
+          acknowledgedAt: new Date(),
+        }),
         find: jest.fn().mockResolvedValue([]),
         create: jest.fn(),
         save: jest.fn(),
@@ -69,6 +74,11 @@ describe("InvestmentService", () => {
     expect(mockQueryBuilder.setLock).toHaveBeenCalledWith("pessimistic_write");
     expect(result.status).toBe(InvestmentStatus.PENDING);
     expect(result.investmentAmount).toBe("475.0000");
+    const memo = createInvestmentFundingMemo(result.invoiceId, result.id);
+    expect(result).toMatchObject({
+      stellarMemoType: memo.type,
+      stellarMemo: memo.value,
+    });
     // expectedReturn = 475 * (1000 / 950) = 475 * 1.0526315789 = 500
     expect(result.expectedReturn).toBe("500.0000");
     expect(mockEntityManager.save).toHaveBeenCalledTimes(2); // Investment, and invoice funded_amount

@@ -11,6 +11,7 @@ import {
   type NotificationJob,
   type NotificationJobStore,
 } from "./notification-job-store";
+import { resolveJobFamilyBudget } from "./job-concurrency";
 
 /**
  * Queue-based batch notification dispatcher for invoice lifecycle events.
@@ -31,12 +32,7 @@ import {
  */
 
 export type InvoiceLifecycleEventKind =
-  | "funded"
-  | "settled"
-  | "rejected"
-  | "approved"
-  | "deadline_extended"
-  | "matured";
+  "funded" | "settled" | "rejected" | "approved" | "deadline_extended" | "matured";
 
 export type InvoiceEventSubject = Pick<Invoice, "id" | "sellerId" | "invoiceNumber">;
 
@@ -86,6 +82,7 @@ export const DEFAULT_MAX_ATTEMPTS = 3;
 const DEFAULT_RETRY_DELAY_MS = 500;
 const DEFAULT_CONCURRENCY = 4;
 const DEFAULT_LEASE_MS = 60_000;
+const DEFAULT_SATURATED_POLL_MS = 100;
 const DEFAULT_DEAD_LETTER_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 type Audience = "seller" | "investors";
@@ -180,6 +177,10 @@ export interface NotificationDispatcherOptions {
   /** Delay before retry n is `retryDelayMs * 2^(n-1)`. */
   retryDelayMs?: number;
   concurrency?: number;
+  /** Shared concurrency ceiling across all replicas for notification dispatch jobs. */
+  globalConcurrency?: number;
+  /** Delay before re-polling when pending jobs are due but the global budget is saturated. */
+  saturatedPollMs?: number;
   /** Test hook for scheduling; defaults to setTimeout. */
   schedule?: (work: () => void, delayMs: number) => void;
   /** Durable job boundary. Defaults to an in-memory store. */
@@ -211,6 +212,8 @@ export class NotificationDispatcher {
   private readonly maxAttempts: number;
   private readonly retryDelayMs: number;
   private readonly concurrency: number;
+  private readonly globalConcurrency: number;
+  private readonly saturatedPollMs: number;
   private readonly schedule: (work: () => void, delayMs: number) => void;
   private readonly jobs: NotificationJobStore;
   private readonly workerId: string;
@@ -224,19 +227,22 @@ export class NotificationDispatcher {
     this.maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
     this.retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
     this.concurrency = options.concurrency ?? DEFAULT_CONCURRENCY;
+    this.globalConcurrency = resolveJobFamilyBudget(
+      "notification_dispatch",
+      options.globalConcurrency
+    );
+    this.saturatedPollMs = options.saturatedPollMs ?? DEFAULT_SATURATED_POLL_MS;
     this.schedule =
       options.schedule ??
       ((work, delayMs) => {
         setTimeout(work, delayMs).unref?.();
       });
     this.now = options.now ?? (() => new Date());
-    this.jobs =
-      options.jobs ??
-      new InMemoryNotificationJobStore({ now: this.now });
-    this.workerId = options.workerId ?? `worker-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+    this.jobs = options.jobs ?? new InMemoryNotificationJobStore({ now: this.now });
+    this.workerId =
+      options.workerId ?? `worker-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
     this.leaseMs = options.leaseMs ?? DEFAULT_LEASE_MS;
-    this.deadLetterRetentionMs =
-      options.deadLetterRetentionMs ?? DEFAULT_DEAD_LETTER_RETENTION_MS;
+    this.deadLetterRetentionMs = options.deadLetterRetentionMs ?? DEFAULT_DEAD_LETTER_RETENTION_MS;
     this.autoDispatch = options.autoDispatch !== false;
   }
 
@@ -244,15 +250,9 @@ export class NotificationDispatcher {
    * Persists an event and returns once it is durably queued. Returns false when
    * the event is already known (pending, in flight, or dead-lettered).
    */
-  async enqueue(
-    event: InvoiceLifecycleEvent,
-    correlationId?: string
-  ): Promise<boolean> {
+  async enqueue(event: InvoiceLifecycleEvent, correlationId?: string): Promise<boolean> {
     const resolvedCorrelationId = sanitizeNotificationText(
-      correlationId ??
-      event.correlationId ??
-      getCorrelationId?.() ??
-      randomUUID()
+      correlationId ?? event.correlationId ?? getCorrelationId?.() ?? randomUUID()
     );
     const eventWithCorrelation = sanitizeNotificationEvent({
       ...event,
@@ -301,7 +301,15 @@ export class NotificationDispatcher {
     for (;;) {
       await this.pump();
       if (this.active === 0 && (await this.jobs.countActive()) === 0) return;
-      await new Promise<void>((resolve) => this.idleWaiters.push(resolve));
+      await new Promise<void>((resolve) => {
+        const waiter = () => {
+          clearTimeout(pollTimer);
+          resolve();
+        };
+        const pollTimer = setTimeout(waiter, this.saturatedPollMs);
+        pollTimer.unref?.();
+        this.idleWaiters.push(waiter);
+      });
     }
   }
 
@@ -353,6 +361,7 @@ export class NotificationDispatcher {
   }
 
   private async runPumpLoop(): Promise<void> {
+    let hitEmptyClaim = false;
     try {
       while (this.active < this.concurrency) {
         const limit = this.concurrency - this.active;
@@ -361,8 +370,12 @@ export class NotificationDispatcher {
           now: this.now(),
           limit,
           leaseMs: this.leaseMs,
+          maxGlobalActive: this.globalConcurrency,
         });
-        if (jobs.length === 0) break;
+        if (jobs.length === 0) {
+          hitEmptyClaim = true;
+          break;
+        }
 
         for (const job of jobs) {
           this.active += 1;
@@ -374,16 +387,17 @@ export class NotificationDispatcher {
         if (jobs.length < limit) break;
       }
     } finally {
-      await this.scheduleWakeupIfIdle();
+      await this.scheduleWakeupIfIdle(hitEmptyClaim);
     }
   }
 
   /** Schedules one future pump when pending retries or leases are not yet due. */
-  private async scheduleWakeupIfIdle(): Promise<void> {
+  private async scheduleWakeupIfIdle(hitEmptyClaim = false): Promise<void> {
     if (this.active > 0 || this.wakeupScheduled) return;
     const next = await this.jobs.nextRunAt(this.leaseMs);
     if (!next) return;
-    const delayMs = Math.max(0, next.getTime() - this.now().getTime());
+    const rawDelayMs = Math.max(0, next.getTime() - this.now().getTime());
+    const delayMs = hitEmptyClaim && rawDelayMs === 0 ? this.saturatedPollMs : rawDelayMs;
     this.wakeupScheduled = true;
     this.schedule(() => {
       this.wakeupScheduled = false;
@@ -480,7 +494,10 @@ export class NotificationDispatcher {
     }
   }
 
-  private async deliver({ eventId, event }: Pick<NotificationJob, "eventId" | "event">): Promise<number> {
+  private async deliver({
+    eventId,
+    event,
+  }: Pick<NotificationJob, "eventId" | "event">): Promise<number> {
     const template = TEMPLATES[event.kind];
     const recipients = new Set<string>();
     if (template.audience.includes("seller")) {

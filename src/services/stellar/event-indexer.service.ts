@@ -1,12 +1,15 @@
 import { createHash, randomUUID } from "crypto";
-import { SorobanRpc, scValToNative, xdr } from "stellar-sdk";
+import { rpc as SorobanRpc, scValToNative, xdr } from "@stellar/stellar-sdk";
 import { In, type DataSource, type Repository } from "typeorm";
 import type { AppLogger } from "../../observability/logger";
 import { logger as globalLogger } from "../../observability/logger";
 import { Investment } from "../../models/Investment.model";
+import { isInvestmentFundingMemo } from "../../utils/stellar-memo";
 import { Invoice } from "../../models/Invoice.model";
 import { SorobanEventLog } from "../../models/SorobanEventLog.model";
 import { SorobanIndexerCheckpoint } from "../../models/SorobanIndexerCheckpoint.model";
+import { IndexerControlAuditLog } from "../../models/IndexerControlAuditLog.model";
+import type { WorkerHealthRegistry } from "../../observability/worker-health";
 import { InvestmentStatus, InvoiceStatus } from "../../types/enums";
 import type { DecodedSorobanEvent } from "../../types/soroban.types";
 import type { ContractEventBus } from "../contract-event-bus.service";
@@ -58,7 +61,14 @@ export interface EventIndexerServiceDependencies {
   lagAlertThresholdLedgers?: number;
   eventBus?: ContractEventBus;
   settlementService?: SettlementService;
+  /** Optional: reports each poll cycle's outcome for admin health diagnostics (#1010). */
+  workerHealth?: WorkerHealthRegistry;
+  /** Name under which this indexer's poll cycles report to `workerHealth`. */
+  workerHealthName?: string;
 }
+
+/** A poll cycle running longer than this without a success is stale (#1010). */
+export const EVENT_INDEXER_STALE_AFTER_SECONDS = 600;
 
 export interface PollEventsOptions {
   startLedger?: number;
@@ -84,6 +94,8 @@ export class EventIndexerService {
   private readonly leaseOwner = randomUUID();
   private readonly lagAlertThresholdLedgers: number;
   private readonly eventBus?: ContractEventBus;
+  private readonly workerHealth?: WorkerHealthRegistry;
+  private readonly workerHealthName: string;
 
   private intervalHandle: NodeJS.Timeout | null = null;
   private lastIndexedLedger = 0;
@@ -136,8 +148,7 @@ export class EventIndexerService {
       dependencies.network,
       dependencies.rpcUrl
     );
-    this.newStreamBackfillPolicy =
-      dependencies.newStreamBackfillPolicy ?? "backfill_from_genesis";
+    this.newStreamBackfillPolicy = dependencies.newStreamBackfillPolicy ?? "backfill_from_genesis";
     this.checkpointId = EventIndexerService.deriveCheckpointKey(
       this.network,
       this.normalizedContractIds
@@ -148,6 +159,10 @@ export class EventIndexerService {
     this.lagAlertThresholdLedgers = dependencies.lagAlertThresholdLedgers ?? 100;
     this.eventBus = dependencies.eventBus;
     this.settlementService = dependencies.settlementService;
+    this.workerHealth = dependencies.workerHealth;
+    this.workerHealthName =
+      dependencies.workerHealthName ?? `soroban-event-indexer:${this.checkpointId}`;
+    this.workerHealth?.register(this.workerHealthName, EVENT_INDEXER_STALE_AFTER_SECONDS);
 
     if (dependencies.server) {
       this.rpcServer = dependencies.server;
@@ -238,7 +253,8 @@ export class EventIndexerService {
     const contractIdStr = rawEvent.contractId
       ? typeof rawRecord.contractId === "string"
         ? (rawRecord.contractId as string)
-        : typeof (rawEvent.contractId as unknown as { contractId?: () => string }).contractId === "function"
+        : typeof (rawEvent.contractId as unknown as { contractId?: () => string }).contractId ===
+            "function"
           ? (rawEvent.contractId as unknown as { contractId: () => string }).contractId()
           : String(rawEvent.contractId)
       : "";
@@ -300,7 +316,9 @@ export class EventIndexerService {
         }
 
         const response = await this.rpcServer.getEvents(params);
-        const responseWithCursor = response as SorobanRpc.Api.GetEventsResponse & { cursor?: string };
+        const responseWithCursor = response as SorobanRpc.Api.GetEventsResponse & {
+          cursor?: string;
+        };
 
         this.latestObservedLedger = Math.max(this.latestObservedLedger, response.latestLedger ?? 0);
         this.latestLedgerSeen = Math.max(this.latestLedgerSeen, response.latestLedger ?? 0);
@@ -390,11 +408,13 @@ export class EventIndexerService {
             })
           : null;
 
-        const receipts = !existing?.processed && this.dataSource?.options.type === "postgres"
-          ? await this.dataSource.query(
-              `SELECT 1 FROM event_replay_receipts WHERE source = $1 AND scope = $2 AND event_id = $3`,
-              ["soroban_event_logs", incoming.contractId, eventId],
-            ) : [];
+        const receipts =
+          !existing?.processed && this.dataSource?.options.type === "postgres"
+            ? await this.dataSource.query(
+                `SELECT 1 FROM event_replay_receipts WHERE source = $1 AND scope = $2 AND event_id = $3`,
+                ["soroban_event_logs", incoming.contractId, eventId]
+              )
+            : [];
         if (existing?.processed || receipts.length > 0) {
           processedCount++;
           continue;
@@ -487,7 +507,11 @@ export class EventIndexerService {
         if (fencingToken && !(await this.renewCheckpointLease(fencingToken))) {
           throw new Error("Soroban indexer batch lease was lost before projection.");
         }
-        await this.applyEventStateTransition(event);
+        const applied = await this.applyEventStateTransition(event);
+        if (!applied) {
+          highestProcessedLedger = Math.max(highestProcessedLedger, event.ledger);
+          continue;
+        }
         await this.investorInsightsService?.processEvent(event);
 
         if (this.eventBus) {
@@ -546,18 +570,21 @@ export class EventIndexerService {
   private resolveLedgerTime(
     event: DecodedSorobanEvent,
     eventId: string,
-    stored: Date | null | undefined,
+    stored: Date | null | undefined
   ): LedgerTimeResult {
     const incoming = parseLedgerTime(event.ledgerClosedAt);
     if (stored) {
       const storedTime = new Date(stored);
       if (incoming.ok && incoming.value.getTime() !== storedTime.getTime()) {
         recordReliabilityMetric("indexer_ledger_time_conflicts");
-        this.logger.warn("Replayed event carried a different ledger time; keeping the stored value", {
-          eventId,
-          storedLedgerClosedAt: storedTime.toISOString(),
-          replayedLedgerClosedAt: incoming.value.toISOString(),
-        });
+        this.logger.warn(
+          "Replayed event carried a different ledger time; keeping the stored value",
+          {
+            eventId,
+            storedLedgerClosedAt: storedTime.toISOString(),
+            replayedLedgerClosedAt: incoming.value.toISOString(),
+          }
+        );
       }
       return { ok: true, value: storedTime };
     }
@@ -573,7 +600,7 @@ export class EventIndexerService {
     event: DecodedSorobanEvent,
     eventId: string,
     existingLog: SorobanEventLog | null,
-    reason: InvalidLedgerTimeReason,
+    reason: InvalidLedgerTimeReason
   ): Promise<void> {
     const quarantineReason = `invalid_ledger_time:${reason}`;
     recordReliabilityMetric("indexer_events_quarantined");
@@ -590,7 +617,7 @@ export class EventIndexerService {
       if (existingLog.quarantinedAt) return;
       await this.eventLogRepository.update(
         { eventId },
-        { quarantineReason, quarantinedAt: new Date() },
+        { quarantineReason, quarantinedAt: new Date() }
       );
       return;
     }
@@ -610,7 +637,7 @@ export class EventIndexerService {
         processed: false,
         quarantineReason,
         quarantinedAt: new Date(),
-      }),
+      })
     );
   }
 
@@ -639,7 +666,7 @@ export class EventIndexerService {
              ${fencingToken ? `AND "soroban_indexer_checkpoints"."fencing_token" = ?` : ""}`,
             fencingToken
               ? [checkpointKey, ledgerSequence.toString(), fencingToken]
-              : [checkpointKey, ledgerSequence.toString()],
+              : [checkpointKey, ledgerSequence.toString()]
           );
         } else {
           await this.checkpointRepository.query(
@@ -653,7 +680,7 @@ export class EventIndexerService {
              ${fencingToken ? `AND "soroban_indexer_checkpoints"."fencing_token" = $3` : ""}`,
             fencingToken
               ? [checkpointKey, ledgerSequence.toString(), fencingToken]
-              : [checkpointKey, ledgerSequence.toString()],
+              : [checkpointKey, ledgerSequence.toString()]
           );
         }
         if (fencingToken) {
@@ -683,7 +710,7 @@ export class EventIndexerService {
             ...(checkpoint ?? {}),
             checkpointKey,
             ledgerSequence: ledgerSequence.toString(),
-          }),
+          })
         );
       }
     }
@@ -718,10 +745,10 @@ export class EventIndexerService {
         fencingToken: () => '"fencing_token" + 1',
       })
       .where("checkpoint_key = :checkpointKey", { checkpointKey: this.checkpointId })
-      .andWhere(
-        "(lease_expires_at IS NULL OR lease_expires_at <= :now OR lease_owner = :owner)",
-        { now, owner: this.leaseOwner }
-      )
+      .andWhere("(lease_expires_at IS NULL OR lease_expires_at <= :now OR lease_owner = :owner)", {
+        now,
+        owner: this.leaseOwner,
+      })
       .execute();
     if ((claimed.affected ?? 0) !== 1) return null;
     const row = await repository.findOne({ where: { checkpointKey: this.checkpointId } });
@@ -768,7 +795,7 @@ export class EventIndexerService {
       .execute();
   }
 
-  private async applyEventStateTransition(event: DecodedSorobanEvent): Promise<void> {
+  private async applyEventStateTransition(event: DecodedSorobanEvent): Promise<boolean> {
     const topic = event.topic.toLowerCase();
 
     if (topic === "create_escrow") {
@@ -818,12 +845,24 @@ export class EventIndexerService {
     if (topic === "investment_funded") {
       const investment = await this.findInvestmentForEvent(event);
       if (investment) {
+        const data =
+          event.data && typeof event.data === "object" && !Array.isArray(event.data)
+            ? (event.data as Record<string, unknown>)
+            : {};
+        const memoType = data.memo_type ?? data.memoType;
+        const memoValue = data.memo ?? data.memoValue ?? data.memo_value;
+        if (!isInvestmentFundingMemo(memoType, memoValue, investment.invoiceId, investment.id)) {
+          return false;
+        }
         investment.status = InvestmentStatus.CONFIRMED;
         investment.transactionHash = event.txHash;
         investment.fundingBlock = String(event.ledger);
+        investment.stellarMemoType = memoType as Investment["stellarMemoType"];
+        investment.stellarMemo = memoValue as string;
         await this.investmentRepository?.save(investment);
       }
     }
+    return true;
   }
 
   private extractSettlementProceeds(event: DecodedSorobanEvent): string {
@@ -1046,6 +1085,95 @@ export class EventIndexerService {
     return this.lastIndexedLedger;
   }
 
+  /**
+   * Whether an operator has paused this backfill stream (#1013). Checked
+   * fresh from the checkpoint row on every poll cycle (not cached), so a
+   * pause set by any replica takes effect on the next cycle everywhere.
+   */
+  public async isPaused(): Promise<boolean> {
+    const repository = this.checkpointRepository;
+    if (!repository) return false;
+    const row = await repository.findOne({ where: { checkpointKey: this.checkpointId } });
+    return row?.pausedAt != null;
+  }
+
+  /**
+   * Pauses this backfill stream. Safe to call at any time: it only ever
+   * takes effect between poll cycles (see `start()`), never mid-batch, so
+   * the checkpoint already committed for the in-flight cycle is retained.
+   * Idempotent — pausing an already-paused stream just updates the actor
+   * and reason, and does not throw.
+   */
+  public async pause(actorId: string, reason?: string | null): Promise<void> {
+    await this.setPauseState(actorId, reason ?? null, "paused");
+  }
+
+  /**
+   * Resumes this backfill stream. Idempotent — resuming an already-running
+   * stream is a no-op (no audit row). Does not itself start a new worker;
+   * the existing lease/fencing-token mechanism in
+   * `acquireCheckpointLease()` already guarantees only one replica's poll
+   * loop can hold the lease at a time, so clearing the pause flag cannot
+   * create duplicate active workers.
+   */
+  public async resume(actorId: string, reason?: string | null): Promise<void> {
+    await this.setPauseState(actorId, reason ?? null, "resumed");
+  }
+
+  private async setPauseState(
+    actorId: string,
+    reason: string | null,
+    action: "paused" | "resumed"
+  ): Promise<void> {
+    const repository = this.checkpointRepository;
+    if (!repository || !this.dataSource) {
+      throw new Error("Indexer pause control requires a configured data source.");
+    }
+    const checkpointKey = this.checkpointId;
+
+    await this.dataSource.transaction(async (manager) => {
+      await manager
+        .createQueryBuilder()
+        .insert()
+        .into(SorobanIndexerCheckpoint)
+        .values({
+          checkpointKey,
+          ledgerSequence: "0",
+          leaseOwner: null,
+          leaseExpiresAt: null,
+          fencingToken: "0",
+        })
+        .orIgnore()
+        .execute();
+
+      const current = await manager.findOne(SorobanIndexerCheckpoint, {
+        where: { checkpointKey },
+      });
+      const alreadyInState =
+        action === "paused" ? current?.pausedAt != null : current?.pausedAt == null;
+      if (alreadyInState) return;
+
+      await manager.update(
+        SorobanIndexerCheckpoint,
+        { checkpointKey },
+        action === "paused"
+          ? { pausedAt: new Date(), pausedBy: actorId, pauseReason: reason }
+          : { pausedAt: null, pausedBy: null, pauseReason: null }
+      );
+      await manager.save(
+        IndexerControlAuditLog,
+        manager.create(IndexerControlAuditLog, {
+          checkpointKey,
+          actorId,
+          action,
+          reason,
+        })
+      );
+    });
+
+    this.logger.info(`Soroban indexer backfill ${action}`, { checkpointKey, actorId, reason });
+  }
+
   public start(intervalMs = 10000): void {
     if (this.intervalHandle) return;
 
@@ -1057,12 +1185,19 @@ export class EventIndexerService {
     this.intervalHandle = setInterval(async () => {
       if (this.polling) return;
       this.polling = true;
+      this.workerHealth?.recordRunning(this.workerHealthName);
       try {
+        if (await this.isPaused()) {
+          this.workerHealth?.recordSuccess(this.workerHealthName);
+          return;
+        }
         const events = await this.pollContractEvents();
         if (events.length > 0) {
           await this.ingestEvents(events);
         }
+        this.workerHealth?.recordSuccess(this.workerHealthName);
       } catch (err) {
+        this.workerHealth?.recordError(this.workerHealthName, err);
         this.logger.error("Error in Soroban event indexer poll cycle", { err });
       } finally {
         this.polling = false;

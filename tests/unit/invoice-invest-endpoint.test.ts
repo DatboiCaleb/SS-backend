@@ -7,6 +7,7 @@ import { Keypair } from "@stellar/stellar-sdk";
 import { createInvoiceStateMachine } from "../../src/lib/invoice-state-machine";
 import { createErrorMiddleware } from "../../src/middleware/error.middleware";
 import { resetRateLimitStores } from "../../src/middleware/rate-limit-wallet.middleware";
+import { getRedisClient } from "../../src/config/redis";
 import { Investment } from "../../src/models/Investment.model";
 import { InvestorAcknowledgement } from "../../src/models/InvestorAcknowledgement.model";
 import { Invoice } from "../../src/models/Invoice.model";
@@ -22,6 +23,7 @@ import {
 import type { InvoiceService } from "../../src/services/invoice.service";
 import { InvestmentStatus, InvoiceStatus, KYCStatus, UserType } from "../../src/types/enums";
 import { ServiceError } from "../../src/utils/service-error";
+import { createInvestmentFundingMemo } from "../../src/utils/stellar-memo";
 
 const SELLER_ID = "seller-1";
 
@@ -224,12 +226,15 @@ describe("POST /invoices/:id/invest (#465)", () => {
         investInput(invoice, { amount: "237.5" })
       );
 
+      const memo = createInvestmentFundingMemo(invoice.id, result.investment.id);
       expect(result.investment).toMatchObject({
         invoiceId: invoice.id,
         investmentAmount: "237.5000",
         expectedReturn: "250.0000",
         status: InvestmentStatus.PENDING,
         fundingBlock: "1000",
+        stellarMemoType: memo.type,
+        stellarMemo: memo.value,
       });
       expect(result.funding).toEqual({
         invoiceId: invoice.id,
@@ -540,7 +545,10 @@ describe("POST /invoices/:id/invest (#465)", () => {
     const investorWallet = investorKeypair.publicKey();
 
     // The per-wallet rate limit is shared process-wide; each test starts clean.
-    beforeEach(() => resetRateLimitStores());
+    beforeEach(async () => {
+      resetRateLimitStores();
+      await getRedisClient().flushdb();
+    });
 
     function buildApp(invoice: Invoice, kycStatus = KYCStatus.APPROVED) {
       const db = createFakeDatabase(invoice);
@@ -607,6 +615,8 @@ describe("POST /invoices/:id/invest (#465)", () => {
         investmentAmount: "150.2500",
         fundingBlock: "42",
         status: InvestmentStatus.PENDING,
+        stellarMemoType: "hash",
+        stellarMemo: expect.stringMatching(/^[0-9a-f]{64}$/),
       });
       expect(response.body.data.funding).toMatchObject({
         fundedAmount: "150.2500",

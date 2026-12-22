@@ -2,9 +2,11 @@
  * DataSource entry point consumed by the TypeORM CLI
  * (`migration:run`, `migration:revert`, `migration:generate`, `migration:show`).
  *
- * This module is intentionally a thin re-export of the application DataSource
- * defined in `./database`, so the CLI and the running application always share
- * exactly one connection configuration.
+ * The CLI's default export (`cliDataSource`) uses MIGRATION_DATABASE_URL when
+ * set, so the migration role can have schema-altering privileges the running
+ * API never needs (issue #1006) — see docs/DATABASE_PRIVILEGE_SEPARATION.md.
+ * Falls back to the runtime DataSource (DATABASE_URL) when unset, logging a
+ * warning so an unseparated deployment is visible rather than silent.
  *
  * On top of that, this module performs a fast-failing pre-flight check with
  * actionable logging: a misconfigured environment otherwise surfaces as an
@@ -12,14 +14,44 @@
  * diagnose in CI/CD.
  *
  * The runtime helpers below (`initializeDataSource`, `closeDataSource`,
- * `getDataSource`) are idempotent and thread-safe so they can be reused from
- * both the long-running HTTP server (`src/index.ts`) and CLI processes without
- * risking double-initialization or torn-down connections.
+ * `isDataSourceReady`) are for the long-running HTTP server specifically and
+ * always bind to the runtime DataSource (DATABASE_URL), never to
+ * `cliDataSource` — the API process must never run with migration-role
+ * privileges just because MIGRATION_DATABASE_URL happens to be set in its
+ * environment.
  */
 import { DataSource } from "typeorm";
 import { logger } from "../observability/logger";
 import { AppError } from "../utils/http-error";
-import dataSource from "./database";
+import runtimeDataSource, { createMigrationDataSource } from "./database";
+
+/**
+ * CLI commands (migration:run, migration:revert, migration:show) use
+ * MIGRATION_DATABASE_URL when set, so deployments can give the migration
+ * role schema-altering privileges the running API never needs (issue
+ * #1006). Falls back to the runtime DataSource (DATABASE_URL) when unset,
+ * for local development and any deployment that hasn't separated roles
+ * yet — logged as a warning so that gap is visible, not silent.
+ */
+const migrationDatabaseUrl = process.env.MIGRATION_DATABASE_URL;
+
+if (!migrationDatabaseUrl) {
+  logger.warn(
+    "MIGRATION_DATABASE_URL is not set; migrations will run with the same credentials as the API runtime (DATABASE_URL). Set MIGRATION_DATABASE_URL to a separately-privileged role for production deployments."
+  );
+}
+
+const cliDataSource = migrationDatabaseUrl
+  ? createMigrationDataSource(migrationDatabaseUrl)
+  : runtimeDataSource;
+
+// `initializeDataSource` / `closeDataSource` / `isDataSourceReady` below are
+// for the long-running API process specifically: they must always bind to
+// `runtimeDataSource`, never to `cliDataSource`. Swapping them would start
+// the API with the migration role's schema-altering privileges whenever
+// MIGRATION_DATABASE_URL happens to be set in that process's environment —
+// exactly the privilege separation this module exists to enforce.
+const dataSource = runtimeDataSource;
 
 function assertValidDataSource(source: unknown): asserts source is DataSource {
   if (!source || typeof source !== "object") {
@@ -27,7 +59,7 @@ function assertValidDataSource(source: unknown): asserts source is DataSource {
       500,
       "DataSource is not properly initialized. Check database configuration.",
       "DATASOURCE_INVALID",
-      { received: typeof source },
+      { received: typeof source }
     );
   }
 
@@ -36,12 +68,13 @@ function assertValidDataSource(source: unknown): asserts source is DataSource {
     throw new AppError(
       500,
       "DataSource is missing required TypeORM methods.",
-      "DATASOURCE_SHAPE_INVALID",
+      "DATASOURCE_SHAPE_INVALID"
     );
   }
 }
 
 assertValidDataSource(dataSource);
+assertValidDataSource(cliDataSource);
 
 let initializationPromise: Promise<DataSource> | null = null;
 
@@ -52,14 +85,18 @@ function describeDataSource(source: DataSource): Record<string, unknown> {
     driver: driverType,
     environment: process.env.NODE_ENV ?? "development",
     production: isProduction,
-    auto_migrations: (source.options as { migrationsRun?: boolean } | undefined)?.migrationsRun === true,
+    auto_migrations:
+      (source.options as { migrationsRun?: boolean } | undefined)?.migrationsRun === true,
   };
 }
 
 async function initializeInternal(source: DataSource): Promise<DataSource> {
   try {
     if (source.isInitialized) {
-      logger.debug("DataSource already initialized, reusing connection", describeDataSource(source));
+      logger.debug(
+        "DataSource already initialized, reusing connection",
+        describeDataSource(source)
+      );
       return source;
     }
 
@@ -82,7 +119,7 @@ async function initializeInternal(source: DataSource): Promise<DataSource> {
       500,
       `DataSource initialization failed: ${reason}`,
       "DATASOURCE_INIT_FAILED",
-      { reason },
+      { reason }
     );
   }
 }
@@ -94,7 +131,10 @@ async function initializeInternal(source: DataSource): Promise<DataSource> {
  */
 export async function initializeDataSource(): Promise<DataSource> {
   if (dataSource.isInitialized) {
-    logger.debug("DataSource already initialized, reusing connection", describeDataSource(dataSource));
+    logger.debug(
+      "DataSource already initialized, reusing connection",
+      describeDataSource(dataSource)
+    );
     return dataSource;
   }
 
@@ -127,12 +167,9 @@ export async function closeDataSource(): Promise<void> {
       ...describeDataSource(dataSource),
       error: reason,
     });
-    throw new AppError(
-      500,
-      `DataSource shutdown failed: ${reason}`,
-      "DATASOURCE_SHUTDOWN_FAILED",
-      { reason },
-    );
+    throw new AppError(500, `DataSource shutdown failed: ${reason}`, "DATASOURCE_SHUTDOWN_FAILED", {
+      reason,
+    });
   } finally {
     initializationPromise = null;
   }
@@ -147,5 +184,8 @@ export function isDataSourceReady(): boolean {
   return dataSource.isInitialized;
 }
 
-// Default export preserved for the TypeORM CLI (`-d src/config/data-source.ts`).
-export default dataSource;
+// Default export is what the TypeORM CLI (`-d src/config/data-source.ts`)
+// actually connects with — intentionally `cliDataSource`, not the runtime
+// `dataSource` above, so migrations can run under a separately-privileged
+// role (see docs/DATABASE_PRIVILEGE_SEPARATION.md).
+export default cliDataSource;

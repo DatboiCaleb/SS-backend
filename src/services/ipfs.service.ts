@@ -34,7 +34,11 @@ export class IPFSService {
 
   validateUploadMetadata(size: number, mimeType: string): void {
     if (!Number.isInteger(size) || size <= 0 || size > this.config.maxFileSizeMB * 1024 * 1024) {
-      throw new ServiceError("file_too_large", "File size must be positive and within the configured IPFS limit", 400);
+      throw new ServiceError(
+        "file_too_large",
+        "File size must be positive and within the configured IPFS limit",
+        400
+      );
     }
     if (!this.config.allowedMimeTypes.includes(mimeType)) {
       throw new ServiceError("invalid_file_type", "File type is not allowed", 400);
@@ -191,7 +195,7 @@ export class IPFSService {
     const gatewayUrl = this.config.gatewayUrl;
     // Pinata V3 uses /files/CID, but /ipfs/CID is often supported on gateways.
     // We'll use /ipfs/CID as default for backward compatibility with v2 uploads.
-    const targetUrl = `${gatewayUrl}/ipfs/${cid}`;
+    const targetUrl = `${gatewayUrl}/ipfs/${encodeURIComponent(cid)}`;
     const expires = this.config.gatewayTokenTtlSeconds;
 
     this.logger.info("Generating signed IPFS gateway URL", {
@@ -244,6 +248,83 @@ export class IPFSService {
         "The requested IPFS document is currently unavailable from the gateway. Please try again in a few moments.",
         503
       );
+    }
+  }
+
+  async downloadDocument(cid: string): Promise<{ body: Buffer; contentType: string }> {
+    const maxBytes = this.config.maxFileSizeMB * 1024 * 1024;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 30_000);
+
+    try {
+      const signedUrl = await this.generateSignedUrl(cid);
+      const response = await this.fetchImplementation(signedUrl, { signal: controller.signal });
+      if (!response.ok) {
+        throw new ServiceError(
+          "ipfs_document_unavailable",
+          "The requested IPFS document is currently unavailable from the gateway.",
+          503
+        );
+      }
+
+      const contentLength = Number(response.headers.get("content-length"));
+      if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        throw new ServiceError(
+          "document_too_large",
+          "The requested document exceeds the maximum download size.",
+          413
+        );
+      }
+      if (!response.body) {
+        throw new ServiceError(
+          "ipfs_document_unavailable",
+          "The requested IPFS document is currently unavailable from the gateway.",
+          503
+        );
+      }
+
+      const reader = response.body.getReader();
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let finished = false;
+      while (!finished) {
+        const result = await reader.read();
+        if (result.done) {
+          finished = true;
+          continue;
+        }
+        if (!result.value) continue;
+
+        totalBytes += result.value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel();
+          throw new ServiceError(
+            "document_too_large",
+            "The requested document exceeds the maximum download size.",
+            413
+          );
+        }
+        chunks.push(Buffer.from(result.value));
+      }
+
+      return {
+        body: Buffer.concat(chunks, totalBytes),
+        contentType: "application/octet-stream",
+      };
+    } catch (error) {
+      if (error instanceof ServiceError) throw error;
+
+      this.logger.error("Failed to retrieve IPFS document", {
+        cid,
+        error: error instanceof Error ? error.message : "Unknown error",
+      });
+      throw new ServiceError(
+        "ipfs_document_unavailable",
+        "The requested IPFS document is currently unavailable from the gateway.",
+        503
+      );
+    } finally {
+      clearTimeout(timeout);
     }
   }
 }

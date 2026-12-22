@@ -1,5 +1,5 @@
 import type { Request, Response, NextFunction } from "express";
-import Joi from "joi";
+import { z } from "zod";
 import type {
   MarketplaceService,
   MarketplaceFilters,
@@ -9,23 +9,18 @@ import { InvoiceStatus } from "../types/enums";
 import { HttpError } from "../utils/http-error";
 import { ServiceError } from "../utils/service-error";
 
-const getInvoicesSchema = Joi.object({
-  page: Joi.number().integer().min(1).default(1),
-  limit: Joi.number().integer().min(1).max(100).default(20),
-  cursor: Joi.string().trim().allow(null, "").optional(),
-  status: Joi.alternatives()
-    .try(
-      Joi.string(),
-      Joi.array().items(Joi.string())
-    )
-    .optional(),
-  filter: Joi.string().optional(),
-  dueBefore: Joi.date().iso().optional(),
-  minAmount: Joi.number().min(0).optional(),
-  maxAmount: Joi.number().min(0).optional(),
-  sort: Joi.string().optional().default("amount"),
-  sortOrder: Joi.string().valid("ASC", "DESC", "asc", "desc").default("DESC"),
-  search: Joi.string().trim().max(255).optional(),
+const getInvoicesSchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+  cursor: z.string().trim().nullable().optional(),
+  status: z.union([z.string(), z.array(z.string())]).optional(),
+  filter: z.string().optional(),
+  dueBefore: z.coerce.date().optional(),
+  minAmount: z.coerce.number().min(0).optional(),
+  maxAmount: z.coerce.number().min(0).optional(),
+  sort: z.string().default("amount"),
+  sortOrder: z.enum(["ASC", "DESC", "asc", "desc"]).default("DESC"),
+  search: z.string().trim().max(255).optional(),
 });
 
 export interface GetInvoicesRequest extends Request {
@@ -49,14 +44,12 @@ export function createMarketplaceController(marketplaceService: MarketplaceServi
     async getInvoices(req: GetInvoicesRequest, res: Response, next: NextFunction): Promise<void> {
       try {
         // Validate query parameters
-        const { error, value } = getInvoicesSchema.validate(req.query, {
-          stripUnknown: true,
-          convert: true,
-        });
-
-        if (error) {
-          throw new HttpError(400, `Invalid query parameters: ${error.message}`);
+        const parsed = getInvoicesSchema.safeParse(req.query);
+        if (!parsed.success) {
+          const message = parsed.error.issues.map((i) => i.message).join("; ");
+          throw new HttpError(400, `Invalid query parameters: ${message}`);
         }
+        const value = parsed.data;
 
         let sort = value.sort;
         let sortOrder = (value.sortOrder || "DESC").toUpperCase() as "ASC" | "DESC";
@@ -86,7 +79,8 @@ export function createMarketplaceController(marketplaceService: MarketplaceServi
         }
 
         // Parse and normalize filters
-        const normalizedSort = (sort || "created_at") as "due_date" | "discount_rate" | "amount" | "created_at";
+        const normalizedSort = (sort || "created_at") as
+          "due_date" | "discount_rate" | "amount" | "created_at";
         const filters: MarketplaceFilters = {
           status: mappedStatus,
           dueBefore: value.dueBefore,
@@ -105,15 +99,12 @@ export function createMarketplaceController(marketplaceService: MarketplaceServi
         }
 
         if (value.cursor !== undefined) {
-          const cursorResult = await marketplaceService.getPublishedInvoicesByCursor(
-            filters,
-            {
-              sortField: normalizedSort,
-              order: sortOrder,
-              limit: value.limit,
-              cursor: value.cursor || null,
-            }
-          );
+          const cursorResult = await marketplaceService.getPublishedInvoicesByCursor(filters, {
+            sortField: normalizedSort,
+            order: sortOrder,
+            limit: value.limit,
+            cursor: value.cursor || null,
+          });
 
           res.status(200).json({
             success: true,

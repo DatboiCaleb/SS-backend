@@ -1,4 +1,4 @@
-import { Networks } from "stellar-sdk";
+import { Networks } from "@stellar/stellar-sdk";
 import type { StellarNetworkEndpoints, StellarNetworkName } from "../types/network";
 
 /**
@@ -38,7 +38,7 @@ export function getStellarNetworksConfig(): StellarNetworksConfig {
 
 export function resolveStellarNetworkEndpoints(
   config: StellarNetworksConfig,
-  network: StellarNetworkName,
+  network: StellarNetworkName
 ): StellarNetworkEndpoints {
   return config[network];
 }
