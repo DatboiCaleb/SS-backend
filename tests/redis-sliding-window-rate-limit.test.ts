@@ -4,7 +4,10 @@ import jwt from "jsonwebtoken";
 import { Keypair } from "@stellar/stellar-sdk";
 import RedisMock from "ioredis-mock";
 import type { Redis } from "ioredis";
-import { checkSlidingWindow, SLIDING_WINDOW_LUA_SCRIPT } from "../src/lib/redis-sliding-window";
+import {
+  checkSlidingWindow,
+  SLIDING_WINDOW_LUA_SCRIPT as _SLIDING_WINDOW_LUA_SCRIPT,
+} from "../src/lib/redis-sliding-window";
 import {
   createRedisRateLimiter,
   createAuthRateLimiter,
