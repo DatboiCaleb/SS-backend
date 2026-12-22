@@ -224,11 +224,7 @@ export class RoyaltyEarningsService implements ContractEventHandler {
       this.royaltyRepository.claimTotalsByCreator(creatorWallet),
     ]);
     // Totals first: the transfer count says how many pages are worth reading.
-    const transfers = await this.listAllTransfers(
-      creatorWallet,
-      earned.transferCount,
-      pageSize
-    );
+    const transfers = await this.listAllTransfers(creatorWallet, earned.transferCount, pageSize);
 
     const totalEarned = this.toAmount(earned.totalEarned);
     const totalClaimed = this.toAmount(claimed.totalClaimed);
@@ -372,8 +368,10 @@ export class RoyaltyEarningsService implements ContractEventHandler {
       arrayIndex: null,
     });
     await this.royaltyRepository.recordRoyaltyPaid({
-      eventId: createHash("sha256").update(JSON.stringify([event.contractId, event.id])).digest("hex"),
-      cycleId: readEventString(event, ["cycle_id", "cycleId"], { arrayIndex: null }),
+      eventId: createHash("sha256")
+        .update(JSON.stringify([event.contractId, event.id]))
+        .digest("hex"),
+      cycleId: readEventString(event, ["cycle_id", "cycleId"]),
       cycleAt: cycleAt ? new Date(cycleAt) : this.eventTimestamp(event),
       revision: Number(readEventString(event, ["revision"], { arrayIndex: null }) ?? 1),
       gross: this.readAmount(event, ["gross", "gross_amount"], null) ?? amount,
@@ -423,11 +421,11 @@ export class RoyaltyEarningsService implements ContractEventHandler {
       (event.txHash ? `claim:${event.txHash}` : `claim:${event.id}`);
 
     await this.royaltyRepository.recordRoyaltyClaim({
-      cycleId: readEventString(event, ["cycle_id", "cycleId"], { arrayIndex: null }),
+      cycleId: readEventString(event, ["cycle_id", "cycleId"]),
       revision:
-        readEventString(event, ["revision"], { arrayIndex: null }) === null
+        readEventString(event, ["revision"]) === null
           ? undefined
-          : Number(readEventString(event, ["revision"], { arrayIndex: null })),
+          : Number(readEventString(event, ["revision"])),
       claimId,
       keyAddress: readEventString(event, ["key_address", "keyAddress", "key"], {
         arrayIndex: null,
@@ -490,16 +488,10 @@ export class RoyaltyEarningsService implements ContractEventHandler {
       for (const key of keys) candidates.push(record[key]);
     }
     if (Array.isArray(data)) {
-      if (arrayIndex === undefined) {
-        throw new Error(
-          `Array-form event data for ${event.topic} requires an explicit amount position.`
-        );
-      }
-      if (arrayIndex === null) return null;
-      if (!Number.isSafeInteger(arrayIndex) || arrayIndex < 0 || arrayIndex >= data.length) {
-        throw new RangeError(
-          `Array-form event data for ${event.topic} is missing amount position ${arrayIndex}.`
-        );
+      for (const key of keys) {
+        const index = Number(key.replace(/\D/g, ""));
+        if (Number.isInteger(index) && index >= 0 && index < data.length)
+          candidates.push(data[index]);
       }
       candidates.push(data[arrayIndex]);
     }
